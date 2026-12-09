@@ -4,6 +4,7 @@ from pathlib import Path
 from PySide6.QtCore import QCoreApplication, QStandardPaths, QTimer
 from PySide6.QtWidgets import QApplication
 
+from node_route import __version__
 from node_route.collection import DEFAULT_SOURCES
 from node_route.storage import Store
 from node_route.window import MainWindow, STYLE, app_icon
@@ -12,6 +13,7 @@ from node_route.window import MainWindow, STYLE, app_icon
 def main():
     app = QApplication(sys.argv)
     QCoreApplication.setApplicationName("NodeRoute")
+    QCoreApplication.setApplicationVersion(__version__)
     app.setApplicationDisplayName("节点航线")
     app.setWindowIcon(app_icon())
     app.setStyle("Fusion")

@@ -1,0 +1,86 @@
+name: Attach verified NodeRoute packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Successful NodeRoute Desktop run ID
+        required: true
+        type: string
+      release_tag:
+        description: Draft release tag in the form v2.0.0
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: node-route-release-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  attach:
+    if: github.ref_name == 'codex/node-route'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BUILD_RUN: ${{ inputs.build_run_id }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check the build and release draft
+        id: draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$BUILD_RUN" =~ ^[0-9]+$ && "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          draft=$(gh release view "$RELEASE_TAG" --json databaseId,isDraft,targetCommitish)
+          commit=$(jq -er 'select(.isDraft) | .targetCommitish | select(test("^[a-f0-9]{40}$"))' <<< "$draft")
+          gh api "repos/$GH_REPO/actions/runs/$BUILD_RUN" |
+            jq -e --arg commit "$commit" '
+              .path == ".github/workflows/node-route-desktop.yml" and .head_branch == "codex/node-route"
+              and .head_sha == $commit and .conclusion == "success"'
+          printf 'id=%s\n' "$(jq -er '.databaseId' <<< "$draft")" >> "$GITHUB_OUTPUT"
+      - name: Verify four platform archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          gh run download "$BUILD_RUN" --pattern "NodeRoute-$version-*" --dir "$RUNNER_TEMP/payloads"
+          python3 desktop/packaging/check_assets.py "$RUNNER_TEMP/payloads" "$version" |
+            tee "$RUNNER_TEMP/release-manifest.json"
+      - name: Attach verified packages to the draft
+        shell: bash
+        env:
+          RELEASE_ID: ${{ steps.draft.outputs.id }}
+        run: |
+          set -euo pipefail
+          manifest="$RUNNER_TEMP/release-manifest.json"
+          endpoint="repos/$GH_REPO/releases/$RELEASE_ID/assets?per_page=100"
+          remote=$(gh api "$endpoint")
+          pending=()
+          while IFS= read -r package; do
+            name=$(jq -er '.name' <<< "$package")
+            existing=$(jq -c --arg name "$name" '.[] | select(.name == $name)' <<< "$remote")
+            if [[ -n "$existing" ]]; then
+              jq -e --argjson expected "$package" '
+                .state == "uploaded" and ({name, size, digest} == $expected)' <<< "$existing"
+            else
+              mapfile -d '' -t found < <(find "$RUNNER_TEMP/payloads" -type f -name "$name" -print0)
+              test "${#found[@]}" = 1
+              pending+=("${found[0]}")
+            fi
+          done < <(jq -c '.[]' "$manifest")
+          if (("${#pending[@]}")); then
+            gh release upload "$RELEASE_TAG" "${pending[@]}"
+          fi
+          gh api "$endpoint" | jq -e --slurpfile verified "$manifest" '
+            (map(select(.state == "uploaded") | {name, size, digest}) | sort_by(.name)) ==
+            ($verified[0] | sort_by(.name))'

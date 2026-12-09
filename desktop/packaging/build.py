@@ -1,6 +1,7 @@
 import argparse
 import os
 import platform
+import runpy
 import shutil
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[2]
 DESKTOP = ROOT / "desktop"
+VERSION = runpy.run_path(str(DESKTOP / "node_route" / "__init__.py"))["__version__"]
 LICENCES = DESKTOP / "packaging" / "licenses"
 PYTHON_LICENSE = Path(sys.base_prefix) / "LICENSE.txt"
 if not PYTHON_LICENSE.is_file():
@@ -71,7 +73,7 @@ def main():
         shutil.copy2(pyinstaller.locate_file(copying), package_licenses / "PyInstaller-COPYING.txt")
         archive_format = "zip" if os_name == "windows" else "gztar"
         result = shutil.make_archive(
-            str(out / f"NodeRoute-R02-{target}"), archive_format,
+            str(out / f"NodeRoute-{VERSION}-{target}"), archive_format,
             root_dir=archive_root.parent, base_dir=archive_root.name,
         )
         print(result)

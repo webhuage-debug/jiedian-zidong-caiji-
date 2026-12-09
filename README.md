@@ -10,6 +10,10 @@
 
 ## 开发日志
 
+### 2.0.0 · 桌面发行版
+
+- 桌面版开始沿用语义化版本号。软件内版本、构建包和 GitHub Release 统一使用 2.0.0。 [发布记录](https://github.com/webhuage-debug/jiedian-zidong-caiji-/releases/tag/v2.0.0)
+
 ### R02 · 真实采集与跨平台打包
 
 - 接入内置和自定义公开 GitHub 来源，支持启用、停用和删除来源。

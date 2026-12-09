@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from . import __version__
 from .collection import normalize_repository
 from .demo import ENTRIES, FORMATS, OWN, benchmark
 from .dialogs import ApplyDialog, ExportDialog, label
@@ -157,7 +158,7 @@ class MainWindow(QMainWindow):
         self.logs = []
         self.history_log_text = None
 
-        self.setWindowTitle("节点航线 · R02")
+        self.setWindowTitle(f"节点航线 · {__version__}")
         self.setMinimumSize(QSize(760, 540))
         self.resize(1024, 689)
 
@@ -196,7 +197,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(11, 17, 11, 10)
         layout.setSpacing(4)
         layout.addWidget(label("节点航线", "railTitle"))
-        layout.addWidget(label("本地节点采集  R02", "railSubtitle"))
+        layout.addWidget(label(f"本地节点采集  {__version__}", "railSubtitle"))
         layout.addSpacing(15)
         self.navigation = QButtonGroup(self)
         for number, name in enumerate(self.PAGE_NAMES):
@@ -349,7 +350,7 @@ class MainWindow(QMainWindow):
         layout.addStretch()
 
     def _about(self):
-        layout = self._page(7, "节点航线 · R02")
+        layout = self._page(7, f"节点航线 · {__version__}")
         card, content = panel()
         content.addWidget(label("免费开源的本地节点采集与优选工具", "sectionTitle"))
         content.addWidget(label(
