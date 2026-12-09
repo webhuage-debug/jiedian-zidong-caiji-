@@ -1,28 +1,22 @@
 # 节点航线
 
-节点航线是一款免费的本地桌面节点采集工具。打开软件就能从推荐的公开 GitHub 来源采集节点，自动解析、去重，并把结果保存在本机。
+节点航线是一款免费的本地桌面节点采集工具。用户可以通过图形界面从公开 GitHub 来源采集节点，自动解析和去重，并将结果保存在本机。
 
-**[下载 R02 测试预发布](https://github.com/webhuage-debug/jiedian-zidong-caiji-/releases/tag/node-route-r02)**
+## 开发说明
 
-## 下载安装
+- **桌面程序**使用 Python、PySide6（Qt Widgets）和 SQLite。界面、采集任务和本地数据库分开维护。
+- **采集流程**从已启用的公开 GitHub 仓库读取候选文件。节点链接保存在本机，任务日志记录来源、进度和结果。
+- **构建与发布**由 GitHub Actions 构建 Windows x64、macOS Apple Silicon、macOS Intel 和 Linux x64。维护者确认版本后，将四个平台的包放到同一条 GitHub Release，并把最新确认版标记为 Latest。 [桌面版开发说明](desktop/README.md) · [构建说明](desktop/packaging/README.md)
 
-| 系统 | 下载文件 |
-| --- | --- |
-| Windows x64 | `NodeRoute-R02-windows-x64.zip` |
-| macOS Apple Silicon | `NodeRoute-R02-macos-arm64.tar.gz` |
-| macOS Intel | `NodeRoute-R02-macos-x64.tar.gz` |
-| Linux x64 | `NodeRoute-R02-linux-x64.tar.gz` |
+## 开发日志
 
-Windows 用户完整解压后双击 `NodeRoute.exe`。macOS 包供测试使用，分发签名和公证尚待完成。各系统启动说明见 [桌面版文档](desktop/README.md)。
+### R02 · 真实采集与跨平台打包
 
-## R02 功能
+- 接入内置和自定义公开 GitHub 来源，支持启用、停用和删除来源。
+- 解析节点链接、Base64 列表和结构化配置。用指纹去重，结果写入本机 SQLite。
+- 验证了真实采集链路和四个平台的打包启动检查。现阶段节点标为「待检测」。 [R02 发布记录](https://github.com/webhuage-debug/jiedian-zidong-caiji-/releases/tag/node-route-r02)
 
-- 使用推荐来源开始采集，也可添加自己的公开 GitHub 仓库。
-- 自动解析节点链接、Base64 列表和结构化配置，去重后写入本地 SQLite。
-- 在节点管理里查看候选节点，并从任务记录回看采集日志。
+### R01 · Windows 桌面原型
 
-采集结果目前标为「待检测」。真连接检测、Cloudflare 优选和正式导出将逐步接入。
-
-## 源码与构建
-
-[桌面版源码](desktop/) · [构建说明](desktop/packaging/README.md) · [GitHub Actions](https://github.com/webhuage-debug/jiedian-zidong-caiji-/actions)
+- 建立八个功能页面、常驻可折叠日志和运行中的任务取消。
+- 使用示例数据验证多格式导出选择、优选 IP 表格和套用节点的交互，并在 Windows 实测窗口缩放、退出和重启。
