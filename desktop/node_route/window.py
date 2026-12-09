@@ -12,8 +12,10 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
@@ -25,8 +27,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .demo import DemoCollection, ENTRIES, FORMATS, NODES, OWN, benchmark
+from .collection import normalize_repository
+from .demo import ENTRIES, FORMATS, OWN, benchmark
 from .dialogs import ApplyDialog, ExportDialog, label
+from .tasks import CollectionWorker
 
 
 STYLE = """
@@ -146,15 +150,14 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.store = store
         self.collection = None
-        self.collected = self.store.has_collection()
-        self.sources_enabled = self.store.setting("demo_sources", "1") == "1"
+        self.closing_after_task = False
         self.preferred_format = int(self.store.setting("preferred_format", "0"))
         self.node_to_optimize = None
         self.optimized_node = None
         self.logs = []
         self.history_log_text = None
 
-        self.setWindowTitle("节点航线 · R01 原型")
+        self.setWindowTitle("节点航线 · R02")
         self.setMinimumSize(QSize(760, 540))
         self.resize(1024, 689)
 
@@ -179,6 +182,7 @@ class MainWindow(QMainWindow):
         self._settings()
         self._about()
         shell_layout.addWidget(self._dock())
+        self._refresh_sources()
         self._refresh_nodes()
         self._refresh_history()
         self._update_start_buttons()
@@ -192,7 +196,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(11, 17, 11, 10)
         layout.setSpacing(4)
         layout.addWidget(label("节点航线", "railTitle"))
-        layout.addWidget(label("本地桌面原型  R01", "railSubtitle"))
+        layout.addWidget(label("本地节点采集  R02", "railSubtitle"))
         layout.addSpacing(15)
         self.navigation = QButtonGroup(self)
         for number, name in enumerate(self.PAGE_NAMES):
@@ -226,7 +230,7 @@ class MainWindow(QMainWindow):
         self.navigation.button(index).setChecked(True)
 
     def _home(self):
-        layout = self._page(0, "本地采集、真连接复测、优选 IP 与多格式导出。")
+        layout = self._page(0, "从已启用的公开 GitHub 来源采集节点。")
         hero, body = panel()
         self.overview = label("", "sectionTitle")
         body.addWidget(self.overview)
@@ -236,31 +240,24 @@ class MainWindow(QMainWindow):
         body.addLayout(row(self.home_start, button("管理采集源", lambda: self.navigate(2))))
         layout.addWidget(hero)
         self.metrics, metrics_layout = panel()
-        figures = QHBoxLayout()
-        for number, caption in (("12", "发现节点"), ("8", "去重后"), ("3", "通过复测")):
-            item = QVBoxLayout()
-            item.addWidget(label(caption))
-            item.addWidget(label(number, "metricGood" if number == "3" else "metric"))
-            figures.addLayout(item, 1)
-        metrics_layout.addLayout(figures)
+        metrics_layout.addWidget(label("本地节点"))
+        self.node_total = label("0", "metric")
+        metrics_layout.addWidget(self.node_total)
         layout.addWidget(self.metrics)
-        self.home_nodes = table(("节点", "状态", "本机延迟"), "homeNodes")
+        self.home_nodes = table(("节点", "协议", "状态"), "homeNodes")
         layout.addWidget(self.home_nodes, 1)
         self.home_result_actions = QWidget()
-        self.home_result_actions.setLayout(row(
-            button("查看全部", lambda: self.navigate(3)),
-            button("导出节点", lambda: self.export_nodes(NODES)),
-        ))
+        self.home_result_actions.setLayout(row(button("查看全部", lambda: self.navigate(3))))
         layout.addWidget(self.home_result_actions)
         layout.addStretch()
 
     def _collection(self):
-        layout = self._page(1, "演示流程 · 获取来源 → 快速筛选 → 本机真连接复测。")
+        layout = self._page(1, "读取公开 GitHub 文件，解析、去重并保存到本机。")
         frame, body = panel()
         self.phase = label("等待开始", "sectionTitle")
         self.counts = label("开始采集后会显示进度。")
         self.progress = QProgressBar()
-        self.progress.setRange(0, 3)
+        self.progress.setRange(0, 1)
         self.progress.setTextVisible(False)
         self.progress.setAccessibleName("采集进度")
         body.addWidget(self.phase)
@@ -274,31 +271,30 @@ class MainWindow(QMainWindow):
         layout.addStretch()
 
     def _sources(self):
-        layout = self._page(2, "首次运行可直接使用内置推荐来源。")
-        card, content = panel()
-        content.addWidget(label("内置推荐来源", "sectionTitle"))
-        content.addWidget(label("R01 使用本地示例流程，可在这里体验启用或停用入口。"))
-        enabled = QCheckBox("启用推荐来源")
-        enabled.setChecked(self.sources_enabled)
-        enabled.toggled.connect(self._set_sources)
-        content.addWidget(enabled)
-        layout.addWidget(card)
-        layout.addStretch()
+        layout = self._page(2, "内置推荐来源可直接使用，也可以添加公开 GitHub 仓库。")
+        self.source_table = table(("公开 GitHub 仓库", "状态"), "sourceTable")
+        self.source_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.source_table.itemSelectionChanged.connect(self._update_source_actions)
+        self.source_add = button("添加 GitHub 来源", self._add_source, True, "sourceAdd")
+        self.source_toggle = button("启用 / 停用", self._toggle_source, name="sourceToggle")
+        self.source_remove = button("删除来源", self._remove_source, name="sourceRemove")
+        layout.addLayout(row(self.source_add, self.source_toggle, self.source_remove))
+        layout.addWidget(self.source_table, 1)
 
     def _nodes(self):
-        layout = self._page(3, "最近一次通过本机复测的节点。")
-        self.node_table = table(("节点", "协议", "状态", "本机延迟"), "nodesTable")
+        layout = self._page(3, "已入库的候选节点。当前版本将它们标为待检测。")
+        self.node_table = table(("节点入口", "协议", "来源", "状态"), "nodesTable")
         self.node_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.node_table.itemSelectionChanged.connect(self._update_node_actions)
-        self.export_button = button("导出节点", self._export_selected, True, "exportNodes")
-        self.optimize_button = button("选择优选 IP", self._choose_node_ip, name="chooseIp")
-        layout.addLayout(row(self.export_button, self.optimize_button))
-        self.node_empty = label("还没有检测结果。请先开始采集。")
+        export = QPushButton("导出已通过的节点")
+        export.setEnabled(False)
+        export.setToolTip("节点通过真实检测后可导出。")
+        layout.addLayout(row(export))
+        self.node_empty = label("还没有采集结果。请先开始采集。")
         layout.addWidget(self.node_empty)
         layout.addWidget(self.node_table, 1)
 
     def _ip(self):
-        layout = self._page(4, "先选入口 IP，再选择节点做本机复测。")
+        layout = self._page(4, "交互预览 · 优选 IP 和本机复测仍使用示例数据。")
         self.ip_table = table(
             ("优选 IP", "端口", "机房", "入口延迟", "丢包率", "下载速度"), "ipTable"
         )
@@ -353,12 +349,12 @@ class MainWindow(QMainWindow):
         layout.addStretch()
 
     def _about(self):
-        layout = self._page(7, "节点航线 · R01")
+        layout = self._page(7, "节点航线 · R02")
         card, content = panel()
         content.addWidget(label("免费开源的本地节点采集与优选工具", "sectionTitle"))
         content.addWidget(label(
-            "这是可运行的桌面原型。采集、检测、优选和各格式导出使用示例数据，"
-            "用来体验页面、后台任务和操作顺序。"
+            "已接入公开 GitHub 采集、解析、去重与本地入库。"
+            "真实节点检测、优选与导出尚待接入。"
         ))
         content.addWidget(label("Python · PySide6 / Qt Widgets · SQLite"))
         layout.addWidget(card)
@@ -371,7 +367,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(11, 5, 11, 5)
         layout.setSpacing(5)
         toolbar = QHBoxLayout()
-        self.status = label("就绪 · 本地演示", "taskStatus")
+        self.status = label("就绪 · 本地采集", "taskStatus")
         self.status.setWordWrap(False)
         toolbar.addWidget(self.status)
         toolbar.addStretch()
@@ -433,37 +429,80 @@ class MainWindow(QMainWindow):
         self.logs.clear()
         self._render_logs()
 
-    def _set_sources(self, enabled):
-        self.sources_enabled = enabled
-        self.store.set_setting("demo_sources", "1" if enabled else "0")
+    def _refresh_sources(self):
+        self.source_rows = self.store.sources()
+        fill_table(self.source_table, [
+            (repo, "已启用" if enabled else "已停用") for repo, enabled in self.source_rows
+        ])
         self._update_start_buttons()
-        if self.collection is None:
-            self.status.setText("推荐来源已启用" if enabled else "推荐来源已停用")
+
+    def _update_source_actions(self):
+        is_idle = self.collection is None
+        selected = bool(self.source_table.selectionModel().selectedRows())
+        self.source_add.setEnabled(is_idle)
+        self.source_toggle.setEnabled(selected and is_idle)
+        self.source_remove.setEnabled(selected and is_idle)
+
+    def _add_source(self):
+        text, accepted = QInputDialog.getText(
+            self, "添加 GitHub 来源", "公开仓库 URL 或 owner/repo"
+        )
+        if not accepted:
+            return
+        try:
+            repo = normalize_repository(text)
+        except ValueError as error:
+            QMessageBox.information(self, "检查来源", str(error))
+            return
+        if not self.store.add_source(repo):
+            QMessageBox.information(self, "检查来源", "这个仓库已在采集源列表中。")
+            return
+        self._refresh_sources()
+
+    def _toggle_source(self):
+        if (index := self.source_table.currentRow()) >= 0:
+            repo, enabled = self.source_rows[index]
+            self.store.set_source_enabled(repo, not enabled)
+            self._refresh_sources()
+
+    def _remove_source(self):
+        if (index := self.source_table.currentRow()) < 0:
+            return
+        repo, _ = self.source_rows[index]
+        answer = QMessageBox.question(self, "删除采集源", f"删除 {repo}？已采集的节点仍保存在本机。")
+        if answer == QMessageBox.StandardButton.Yes:
+            self.store.remove_source(repo)
+            self._refresh_sources()
 
     def _save_format(self, index):
         self.preferred_format = index
         self.store.set_setting("preferred_format", str(index))
 
     def _update_start_buttons(self):
-        can_start = self.sources_enabled and self.collection is None
+        has_sources = any(enabled for _, enabled in self.source_rows)
+        can_start = has_sources and self.collection is None
         self.home_start.setEnabled(can_start)
         self.collect_start.setEnabled(can_start)
-        self.home_start.setToolTip("" if self.sources_enabled else "请先在采集源中启用推荐来源。")
+        self.home_start.setToolTip("" if has_sources else "请先在采集源中启用一个来源。")
         self.collect_start.setToolTip(self.home_start.toolTip())
         self.test_ips_button.setEnabled(self.collection is None)
         self.own_ip.setEnabled(self.collection is None)
         self._update_ip_actions()
+        self._update_source_actions()
 
     def start_collection(self):
-        if self.collection is not None or not self.sources_enabled:
+        repositories = [repo for repo, enabled in self.source_rows if enabled]
+        if self.collection is not None or not repositories:
             return
         self.navigate(1)
         self._start_log()
-        self._append_log("开始采集演示。")
-        self.progress.reset()
-        worker = DemoCollection(self)
+        self._append_log(f"开始采集 · {len(repositories)} 个已启用的公开 GitHub 来源。")
+        self.progress.setRange(0, len(repositories))
+        self.progress.setValue(0)
+        worker = CollectionWorker(self.store, repositories, self)
         self.collection = worker
         worker.progress.connect(self._collection_progress)
+        worker.log.connect(self._append_log)
         worker.outcome.connect(self._collection_outcome)
         worker.finished.connect(self._release_collection)
         self._update_start_buttons()
@@ -480,68 +519,50 @@ class MainWindow(QMainWindow):
         self.status.setText(title)
         self.counts.setText(detail)
         self.progress.setValue(step)
-        self._append_log(f"{title}。{detail}")
-        if step == 1:
-            self._append_log("警告 · 示例来源超时，继续处理其余来源。")
-
-    def _collection_outcome(self, completed):
-        state = "已完成" if completed else "已停止"
-        detail = "3 条示例节点通过本机复测" if completed else "用户停止了本轮任务"
+    def _collection_outcome(self, state, inserted, duplicates, failures):
+        detail = f"新增 {inserted} 条待检测，跳过 {duplicates} 条重复"
+        if failures:
+            detail += f"，{failures} 个来源失败"
         self.phase.setText(f"任务{state}")
         self.status.setText(detail)
         self.counts.setText(detail)
         self._append_log(detail + "。")
         self.store.record_task("节点采集", state, detail, "\n".join(self.logs))
         self.stop.setEnabled(False)
-        if completed:
-            self.collected = True
-            self._refresh_nodes()
-            if self.pages.currentIndex() == 1:
-                self.navigate(3)
+        self._refresh_nodes()
+        if state == "已完成" and self.pages.currentIndex() == 1:
+            self.navigate(3)
         self._refresh_history()
 
     def _release_collection(self):
         self.collection.deleteLater()
         self.collection = None
         self._update_start_buttons()
+        if self.closing_after_task:
+            self.close()
 
     def _refresh_nodes(self):
-        self.overview.setText("最近一次采集" if self.collected else "推荐来源已准备好")
+        nodes = self.store.nodes()
+        total = self.store.node_count()
+        self.overview.setText("本地采集结果" if total else "开始采集")
         self.overview_detail.setText(
-            "示例任务已完成本机真连接复测。" if self.collected else "首次采集会自动去重并进行真连接复测。"
+            "采集结果已保存，等待后续检测。" if total
+            else "使用已启用的公开来源，软件会自动解析和去重。"
         )
-        self.metrics.setVisible(self.collected)
-        self.home_nodes.setVisible(self.collected)
-        self.home_result_actions.setVisible(self.collected)
-        self.node_empty.setVisible(not self.collected)
-        if self.collected:
-            fill_table(self.home_nodes, [(node.name, "检测通过", f"{node.latency} ms") for node in NODES])
-            fill_table(self.node_table, [
-                (node.name, node.protocol, "检测通过", f"{node.latency} ms") for node in NODES
-            ])
-        self._update_node_actions()
-
-    def _selected_nodes(self):
-        return tuple(NODES[index.row()] for index in self.node_table.selectionModel().selectedRows())
-
-    def _update_node_actions(self):
-        self.export_button.setEnabled(self.collected)
-        self.optimize_button.setEnabled(len(self._selected_nodes()) == 1)
-
-    def _export_selected(self):
-        self.export_nodes(self._selected_nodes() or NODES)
+        self.node_total.setText(str(total))
+        self.metrics.setVisible(bool(total))
+        self.home_nodes.setVisible(bool(total))
+        self.home_result_actions.setVisible(bool(total))
+        self.node_empty.setVisible(not total)
+        fill_table(self.home_nodes, [(f"{host}:{port}", proto, "待检测") for proto, host, port, _ in nodes[:5]])
+        fill_table(self.node_table, [
+            (f"{host}:{port}", proto, repo, "待检测") for proto, host, port, repo in nodes
+        ])
 
     def export_nodes(self, nodes, version="原节点"):
         dialog = ExportDialog(nodes, version, self.preferred_format, self)
         dialog.exec()
         dialog.deleteLater()
-
-    def _choose_node_ip(self):
-        selected = self._selected_nodes()
-        if selected:
-            self.node_to_optimize = selected[0]
-            self.navigate(4)
-            self.ip_help.setText(f"为 {selected[0].name} 选择一个优选 IP。")
 
     def _own_ip(self):
         self.node_to_optimize = OWN
@@ -564,8 +585,7 @@ class MainWindow(QMainWindow):
         if index < 0:
             return
         entry = ENTRIES[index]
-        nodes = (*NODES, OWN) if self.collected else (OWN,)
-        dialog = ApplyDialog(entry, nodes, self.node_to_optimize, self)
+        dialog = ApplyDialog(entry, (OWN,), self.node_to_optimize, self)
         accepted = dialog.exec() == QDialog.DialogCode.Accepted
         node = dialog.node
         dialog.deleteLater()
@@ -605,7 +625,10 @@ class MainWindow(QMainWindow):
             self.log_toggle.setChecked(True)
 
     def closeEvent(self, event):
-        if self.collection is not None and self.collection.isRunning():
-            self.collection.cancel()
-            self.collection.wait()
+        if self.collection is not None:
+            self.closing_after_task = True
+            self.stop_collection()
+            self.status.setText("正在结束当前采集，请稍候。")
+            event.ignore()
+            return
         super().closeEvent(event)

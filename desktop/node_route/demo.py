@@ -1,7 +1,4 @@
 from dataclasses import dataclass
-from threading import Event
-
-from PySide6.QtCore import QThread, Signal
 
 
 @dataclass(frozen=True)
@@ -49,30 +46,3 @@ FORMATS = (
 def benchmark(entry, node):
     position = (NODES[0], NODES[1], OWN).index(node)
     return entry.measurements[position]
-
-
-class DemoCollection(QThread):
-    progress = Signal(int, str, str)
-    outcome = Signal(bool)
-
-    STAGES = (
-        ("正在读取推荐来源", "3 个示例来源中，2 个已读取，1 个模拟超时。"),
-        ("正在快速筛选", "发现 12 条候选，去重后剩 8 条。"),
-        ("正在本机真连接复测", "3 条示例节点通过复测。"),
-    )
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.cancelled = Event()
-
-    def cancel(self):
-        self.cancelled.set()
-
-    def run(self):
-        for index, (title, detail) in enumerate(self.STAGES, 1):
-            if self.cancelled.is_set():
-                break
-            self.progress.emit(index, title, detail)
-            if self.cancelled.wait(0.55):
-                break
-        self.outcome.emit(not self.cancelled.is_set())

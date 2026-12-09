@@ -9,6 +9,8 @@ server.*.log
 
 data/
 build/
+desktop-dist/
+.node-route-build-*/
 __MACOSX/
 .DS_Store
 

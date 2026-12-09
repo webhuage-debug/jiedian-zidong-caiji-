@@ -1,12 +1,13 @@
-# 本地打包
+# 桌面版构建
 
-在目标系统及架构对应的 Python 3.12 环境安装运行和构建依赖。
+在目标系统及架构对应的 Python 3.12 环境执行。目标为 `windows-x64`、`macos-arm64`、`macos-x64` 或 `linux-x64`。
 
 ```text
-python -m pip install -r requirements.txt PyInstaller==6.19.0
-python -m PyInstaller --noconfirm --windowed --onedir --name NodeRoute main.py
+python -m pip install -r desktop/requirements.txt PyInstaller==6.19.0
+python -m unittest discover -s desktop/tests -v
+python desktop/packaging/build.py windows-x64
 ```
 
-Windows x64 输出目录为 `dist/NodeRoute`。压缩时保留启动程序、`_internal`、README 和随附许可证。
+结果保存在 `desktop-dist/`。Windows 为 ZIP，macOS 和 Linux 为保留应用权限的 TAR.GZ。每个平台的打包步骤都用临时数据库验证程序能启动、创建窗口并退出。
 
-同一个启动入口适用于 macOS 和 Linux 的原生 Python/Qt 环境。macOS 在本机对应架构上检查 `.app`，Linux 在目标架构和发行版上检查 Qt 平台插件及系统库。R01 仅在 Windows x64 实测。
+`codex/node-route` 的更新会触发 GitHub Actions。测试产物位于 Actions 运行记录，发行版可在签名与平台验收后发布到 GitHub Releases。
