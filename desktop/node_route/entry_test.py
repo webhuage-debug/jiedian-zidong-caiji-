@@ -19,6 +19,8 @@ STATUS_LABELS = {
     "non_public": "已跳过非公网入口",
     "protocol_only": "需协议测试",
 }
+RETRYABLE_STATUSES = ("timeout", "unreachable", "dns_failed")
+EXCLUDED_STATUSES = (*RETRYABLE_STATUSES, "non_public")
 TCP_PROTOCOLS = {"vmess", "vless", "trojan", "ss", "ssr", "socks", "socks5", "naive+https"}
 UDP_TRANSPORTS = {"udp", "kcp", "mkcp", "quic", "h3", "udp2raw"}
 PROXY_KEYS = {"http", "https", "all", "socks", "socks5"}
@@ -113,9 +115,16 @@ class EntryTest:
         self.candidates = candidates
         self.probe = probe
         self.cancelled = Event()
+        self.excluded = {}
 
     def cancel(self):
         self.cancelled.set()
+
+    def check_endpoint(self, host, port):
+        result = self.probe(host, port, self.cancelled)
+        if result is not None and result.status in RETRYABLE_STATUSES and not self.cancelled.is_set():
+            return self.probe(host, port, self.cancelled)
+        return result
 
     def run(self, on_progress):
         by_endpoint = {}
@@ -139,7 +148,7 @@ class EntryTest:
                     if self.cancelled.is_set():
                         break
                     checks = {
-                        pool.submit(self.probe, host, port, self.cancelled): by_endpoint[(host, port)]
+                        pool.submit(self.check_endpoint, host, port): by_endpoint[(host, port)]
                         for host, port in endpoints
                     }
                     for future in as_completed(checks):
@@ -148,6 +157,8 @@ class EntryTest:
                             continue
                         fingerprints = checks[future]
                         self.store.record_entry_checks(fingerprints, result)
+                        if result.status in EXCLUDED_STATUSES:
+                            self.excluded.update(dict.fromkeys(fingerprints, result.status))
                         done += len(fingerprints)
                         if result.status == "reachable":
                             reachable += len(fingerprints)

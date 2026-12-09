@@ -2,6 +2,8 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime
 
+from .entry_test import EXCLUDED_STATUSES
+
 
 class Store:
     def __init__(self, path, default_sources=()):
@@ -97,11 +99,17 @@ class Store:
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute("SELECT COUNT(*) FROM collected_nodes").fetchone()[0]
 
-    def entry_overview(self, limit=1000, *, latency_descending=None):
+    def entry_overview(self, limit=1000, *, latency_descending=None, include_excluded=True):
         order = "n.rowid DESC"
         if latency_descending is not None:
             direction = "DESC" if latency_descending else "ASC"
             order = f"c.latency_ms IS NULL, c.latency_ms {direction}, n.rowid DESC"
+        parameters = (limit,)
+        filter_clause = ""
+        if not include_excluded:
+            placeholders = ", ".join("?" for _ in EXCLUDED_STATUSES)
+            filter_clause = f"WHERE c.status IS NULL OR c.status NOT IN ({placeholders})"
+            parameters = (*EXCLUDED_STATUSES, limit)
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute(
                 f"""
@@ -109,9 +117,10 @@ class Store:
                        c.status, c.latency_ms
                 FROM collected_nodes AS n
                 LEFT JOIN entry_checks AS c ON c.fingerprint = n.fingerprint
+                {filter_clause}
                 ORDER BY {order} LIMIT ?
                 """,
-                (limit,),
+                parameters,
             ).fetchall()
 
     def entry_candidates(self, selected=None):

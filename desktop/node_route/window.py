@@ -142,11 +142,14 @@ def fill_table(widget, rows):
             widget.setItem(index, column, item)
 
 
+def entry_address(host, port):
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
 def node_columns(node):
     _, protocol, host, port, repository, status, latency = node
-    address = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     delay = f"{latency} ms" if latency is not None else "—"
-    return address, protocol, repository, delay, STATUS_LABELS.get(status, "待检测")
+    return entry_address(host, port), protocol, repository, delay, STATUS_LABELS.get(status, "待检测")
 
 
 class MainWindow(QMainWindow):
@@ -313,6 +316,9 @@ class MainWindow(QMainWindow):
         export.setEnabled(False)
         export.setToolTip("节点通过真实检测后可导出。")
         layout.addLayout(row(self.test_pending, self.test_selected, self.stop_entry, export))
+        self.show_excluded = QCheckBox("显示已排除节点")
+        self.show_excluded.toggled.connect(self._refresh_node_table)
+        layout.addWidget(self.show_excluded)
         self.entry_status = label("入口延迟取决于当前网络。TUN 或 VPN 也可能影响结果。")
         layout.addWidget(self.entry_status)
         self.node_empty = label("还没有采集结果。请先开始采集。")
@@ -349,7 +355,7 @@ class MainWindow(QMainWindow):
         self.comparison.hide()
 
     def _history(self):
-        layout = self._page(5, "任务结果保存在本机。选中一条记录即可查看该次日志。")
+        layout = self._page(5, "选择一轮入口检测，查看日志中的已排除节点和原因。")
         self.history_table = table(("完成时间", "任务", "状态", "结果"), "historyTable")
         self.history_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.history_table.itemSelectionChanged.connect(self._update_history_actions)
@@ -409,7 +415,6 @@ class MainWindow(QMainWindow):
         self.log_text = QPlainTextEdit("等待任务开始。")
         self.log_text.setObjectName("logPane")
         self.log_text.setReadOnly(True)
-        self.log_text.document().setMaximumBlockCount(100)
         self.log_text.setFixedHeight(104)
         details.addWidget(self.log_text)
         self.warnings_only = QCheckBox("仅看警告和错误")
@@ -433,11 +438,15 @@ class MainWindow(QMainWindow):
         QApplication.clipboard().setText(self.log_text.toPlainText())
 
     def _render_logs(self):
-        lines = self.history_log_text.splitlines() if self.history_log_text is not None else self.logs
+        viewing_history = self.history_log_text is not None
+        lines = self.history_log_text.splitlines() if viewing_history else self.logs[-100:]
         if self.warnings_only.isChecked():
-            lines = [line for line in lines if "  警告 · " in line or "  错误 · " in line]
+            lines = [
+                line for line in lines
+                if line.startswith("警告 · ") or "  警告 · " in line or "  错误 · " in line
+            ]
         self.log_text.setPlainText("\n".join(lines))
-        self.current_log.setVisible(self.history_log_text is not None)
+        self.current_log.setVisible(viewing_history)
 
     def _return_to_live(self):
         self.history_log_text = None
@@ -659,11 +668,21 @@ class MainWindow(QMainWindow):
             self.status.setText(detail)
 
     def _entry_outcome(self, state, done, total, reachable):
-        detail = f"入口检测{state} · 已处理 {done} / {total} 条，可达 {reachable} 条"
+        task = self.entry_worker.task
+        excluded_count = len(task.excluded)
+        detail = f"入口检测{state} · 已处理 {done} / {total} 条，可达 {reachable} 条，排除 {excluded_count} 条"
         self.entry_status.setText(detail)
         self.status.setText(detail)
         self._append_log(("错误 · " if state == "失败" else "") + detail + "。")
-        self.store.record_task("本机入口检测", state, detail, "\n".join(self.logs[self.entry_log_start:]))
+        history = self.logs[self.entry_log_start:]
+        if task.excluded:
+            history.append(f"警告 · 本轮已排除 {excluded_count} 条节点")
+            history.extend(
+                f"警告 · {entry_address(host, port)} · {protocol} · {STATUS_LABELS[task.excluded[fingerprint]]}"
+                for fingerprint, _, protocol, host, port in task.candidates
+                if fingerprint in task.excluded
+            )
+        self.store.record_task("本机入口检测", state, detail, "\n".join(history))
         self.stop_entry.setEnabled(False)
         self._refresh_nodes()
         self._refresh_history()
@@ -686,8 +705,7 @@ class MainWindow(QMainWindow):
         self.metrics.setVisible(bool(total))
         self.home_nodes.setVisible(bool(total))
         self.home_result_actions.setVisible(bool(total))
-        self.node_empty.setVisible(not total)
-        recent = map(node_columns, self.store.entry_overview(limit=5))
+        recent = map(node_columns, self.store.entry_overview(limit=5, include_excluded=False))
         fill_table(self.home_nodes, [(address, protocol, status) for address, protocol, _, _, status in recent])
         self._refresh_node_table()
 
@@ -702,7 +720,14 @@ class MainWindow(QMainWindow):
 
     def _refresh_node_table(self):
         selected = set(self._selected_fingerprints())
-        nodes = self.store.entry_overview(latency_descending=self.latency_descending)
+        nodes = self.store.entry_overview(
+            latency_descending=self.latency_descending, include_excluded=self.show_excluded.isChecked()
+        )
+        self.node_empty.setText(
+            "当前列表没有节点。可开始采集，或勾选「显示已排除节点」。"
+            if not self.show_excluded.isChecked() else "还没有采集结果。请先开始采集。"
+        )
+        self.node_empty.setVisible(not nodes)
         self.node_table.blockSignals(True)
         try:
             self.node_table.clearSelection()

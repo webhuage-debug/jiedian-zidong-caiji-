@@ -74,10 +74,20 @@ class EntryStorageTests(unittest.TestCase):
             self.assertEqual(result["first"], ("reachable", 31))
             self.assertEqual(result["second"], ("reachable", 31))
             self.assertEqual(result["udp"], ("protocol_only", None))
-            retry = EntryTest(restarted, restarted.entry_candidates(["first"]), lambda *_: ProbeResult("timeout"))
+            failed_probe = MagicMock(return_value=ProbeResult("timeout"))
+            retry = EntryTest(restarted, restarted.entry_candidates(["first"]), failed_probe)
             self.assertEqual(retry.run(lambda *_: None), ("已完成", 1, 1, 0))
+            self.assertEqual(failed_probe.call_count, 2)
+            self.assertEqual(retry.excluded, {"first": "timeout"})
             self.assertEqual(restarted.node_count(), 3)
             self.assertEqual([r[-2:] for r in restarted.entry_overview() if r[0] == "first"], [("timeout", None)])
+            self.assertEqual({r[0] for r in restarted.entry_overview(include_excluded=False)}, {"second", "udp"})
+
+            recovered_probe = MagicMock(side_effect=[ProbeResult("timeout"), ProbeResult("reachable", 25)])
+            recovered = EntryTest(restarted, restarted.entry_candidates(["first"]), recovered_probe)
+            self.assertEqual(recovered.run(lambda *_: None), ("已完成", 1, 1, 1))
+            self.assertEqual(recovered.excluded, {})
+            self.assertEqual({r[0] for r in restarted.entry_overview(include_excluded=False)}, {"first", "second", "udp"})
 
     def test_cancel_before_testing_keeps_nodes_pending(self):
         with TemporaryDirectory() as directory:
