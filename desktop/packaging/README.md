@@ -8,7 +8,7 @@ python -m unittest discover -s desktop/tests -v
 python desktop/packaging/build.py windows-x64
 ```
 
-结果保存在 `desktop-dist/`。Windows 为 ZIP，macOS 和 Linux 为保留应用权限的 TAR.GZ。每个平台的打包步骤都用临时数据库验证程序能启动、创建窗口并退出。
+结果保存在 `desktop-dist/`。Windows 为 ZIP，macOS 和 Linux 为保留应用权限的 TAR.GZ。每个平台的打包步骤都用临时数据库验证程序能启动、创建窗口、初始化 TLS 并退出。请使用标准 CPython 构建，确保随包分发的解释器和 TLS 运行库可独立运行。
 
 `codex/node-route` 的更新会触发 GitHub Actions。程序版本定义在 [`node_route/__init__.py`](../node_route/__init__.py)，产物名称采用 `NodeRoute-<版本号>-<平台>`，GitHub Release 标签采用 `v<版本号>`。
 

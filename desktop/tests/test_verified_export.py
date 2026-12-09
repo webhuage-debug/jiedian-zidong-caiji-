@@ -2,13 +2,14 @@ import base64
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest.mock import patch
 
 import yaml
 
 from desktop.node_route.entry_test import ProbeResult
 from desktop.node_route.storage import Store
-from desktop.node_route.verify import ProtocolTest, PROBE_HOST, pin_public_server, probe_config
+from desktop.node_route.verify import ProtocolTest, PROBE_HOST, pin_public_server, probe_config, verify_node
 from desktop.node_route.verified_export import render_verified
 from desktop.node_route.xray_config import UnsupportedNode, outbound_for
 
@@ -17,6 +18,13 @@ LINK = "vless://7a1c3972-609c-4e05-9fe3-ab67e7aa0001@example.invalid:443?type=ws
 
 
 class VerifiedExportTests(unittest.TestCase):
+    @patch("desktop.node_route.verify.subprocess.Popen")
+    @patch("desktop.node_route.verify.ssl.create_default_context", side_effect=FileNotFoundError)
+    @patch("desktop.node_route.verify.pin_public_server", return_value=True)
+    def test_tls_initialization_failure_does_not_report_xray_failure(self, _pin, _tls, launch):
+        self.assertEqual(verify_node(Path("fake-core"), LINK, Event()), ProbeResult("tls_init"))
+        launch.assert_not_called()
+
     def test_export_waits_for_protocol_pass_and_current_reachable_entry(self):
         with TemporaryDirectory() as directory:
             store = Store(Path(directory) / "nodes.db")

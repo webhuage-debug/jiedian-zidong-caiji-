@@ -734,6 +734,9 @@ class MainWindow(QMainWindow):
         self.status.setText(detail)
         self._append_log(detail)
         task = self.entry_worker.task
+        tls_errors = sum(result.status == "tls_init" for result in task.results.values())
+        if tls_errors:
+            self._append_log(f"错误 · {tls_errors} 条因本机 HTTPS 环境初始化失败而未完成真连。")
         details = []
         for fingerprint, _, protocol, host, port in task.candidates:
             result = task.results.get(fingerprint)

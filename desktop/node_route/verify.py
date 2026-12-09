@@ -19,6 +19,7 @@ from .xray_config import UnsupportedNode, outbound_for, server_for
 
 PROBE_HOST = "www.gstatic.com"
 PROBE_PATH = "/generate_204"
+RUNTIME_FAILURES = {"core_error", "tls_init"}
 VERIFY_LABELS = {
     "passed": "真连通过",
     "timeout": "真连超时",
@@ -27,6 +28,9 @@ VERIFY_LABELS = {
     "invalid": "配置无效",
     "non_public": "已跳过非公网入口",
     "core_error": "检测核心启动失败",
+    "tls_init": "HTTPS 环境初始化失败",
+    "tls_certificate": "HTTPS 证书校验失败",
+    "tls_error": "HTTPS 握手失败",
 }
 
 
@@ -89,6 +93,11 @@ def verify_node(core, uri, cancelled):
     except OSError:
         return ProbeResult("failed")
 
+    try:
+        tls_context = ssl.create_default_context()
+    except OSError:
+        return ProbeResult("tls_init")
+
     port = localhost_port()
     password = secrets.token_hex(24)
     config = json.dumps(probe_config(outbound, port, password)).encode()
@@ -115,7 +124,7 @@ def verify_node(core, uri, cancelled):
 
                 auth = base64.b64encode(f"probe:{password}".encode()).decode()
                 connection = http.client.HTTPSConnection(
-                    "127.0.0.1", port, timeout=6, context=ssl.create_default_context()
+                    "127.0.0.1", port, timeout=6, context=tls_context
                 )
                 connection.set_tunnel(PROBE_HOST, 443, headers={"Proxy-Authorization": f"Basic {auth}"})
                 start = monotonic()
@@ -127,6 +136,10 @@ def verify_node(core, uri, cancelled):
                     return ProbeResult("failed")
                 except TimeoutError:
                     return ProbeResult("timeout")
+                except ssl.SSLCertVerificationError:
+                    return ProbeResult("tls_certificate")
+                except ssl.SSLError:
+                    return ProbeResult("tls_error")
                 except (OSError, http.client.HTTPException):
                     return ProbeResult("failed")
                 finally:
@@ -174,4 +187,7 @@ class ProtocolTest:
         except (OSError, ValueError):
             return "失败", len(self.results), total, passed
         state = "已停止" if self.cancelled.is_set() else "已完成"
+        statuses = {result.status for result in self.results.values()}
+        if state == "已完成" and statuses & RUNTIME_FAILURES and statuses <= RUNTIME_FAILURES | {"unsupported", "invalid"}:
+            state = "失败"
         return state, len(self.results), total, passed
