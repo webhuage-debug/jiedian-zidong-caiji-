@@ -1,0 +1,53 @@
+name: Attach verified R02 packages
+
+on:
+  push:
+    branches: [codex/node-route-r02-delivery]
+
+permissions: {}
+
+jobs:
+  attach:
+    if: github.repository == 'webhuage-debug/jiedian-zidong-caiji-'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BUILD_RUN: "48283069445"
+      RELEASE_COMMIT: a5c0a60c552fbdb6684c8a00286f1fde9b8e4fe2
+      RELEASE_TAG: node-route-r02
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check build and draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/runs/$BUILD_RUN" |
+            jq -e --arg commit "$RELEASE_COMMIT" '.head_sha == $commit and .conclusion == "success"'
+          gh release view "$RELEASE_TAG" --json isDraft,isPrerelease,targetCommitish |
+            jq -e --arg commit "$RELEASE_COMMIT" '.isDraft and .isPrerelease and .targetCommitish == $commit'
+      - name: Download and verify four build artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh run download "$BUILD_RUN" --pattern 'NodeRoute-R02-*' --dir "$RUNNER_TEMP/payloads"
+          python3 .github/scripts/check-node-route-release-assets.py "$RUNNER_TEMP/payloads" |
+            tee "$RUNNER_TEMP/release-manifest.json"
+      - name: Attach the archives to the pre-release draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -d '' -t packages < <(find "$RUNNER_TEMP/payloads" -type f \( -name '*.zip' -o -name '*.tar.gz' \) -print0)
+          test "${#packages[@]}" = 4
+          gh release upload "$RELEASE_TAG" "${packages[@]}"
+          gh api "repos/$GH_REPO/releases?per_page=30" |
+            jq -e --arg tag "$RELEASE_TAG" --slurpfile verified "$RUNNER_TEMP/release-manifest.json" '
+              .[] | select(.tag_name == $tag and .draft and .prerelease) |
+              (.assets | map(select(.state == "uploaded") | {name, size, digest}) | sort_by(.name)) ==
+              ($verified[0] | sort_by(.name))'
