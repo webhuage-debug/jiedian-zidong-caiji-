@@ -9,6 +9,7 @@ from importlib.metadata import distribution
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from xray import install_core
 
 ROOT = Path(__file__).resolve().parents[2]
 DESKTOP = ROOT / "desktop"
@@ -22,7 +23,9 @@ if not PYTHON_LICENSE.is_file():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("target", choices=("windows-x64", "macos-arm64", "macos-x64", "linux-x64"))
-    target = parser.parse_args().target
+    parser.add_argument("--xray-archive", type=Path)
+    args = parser.parse_args()
+    target = args.target
     os_name = {"Windows": "windows", "Darwin": "macos", "Linux": "linux"}[platform.system()]
     machine = platform.machine().lower()
     arch = {"amd64": "x64", "x86_64": "x64", "arm64": "arm64", "aarch64": "arm64"}[machine]
@@ -54,6 +57,10 @@ def main():
             archive_root = dist / "NodeRoute"
             executable = archive_root / ("NodeRoute.exe" if os_name == "windows" else "NodeRoute")
 
+        package_licenses = archive_root / "licenses"
+        shutil.copytree(LICENCES, package_licenses)
+        core = install_core(target, args.xray_archive or build / "xray.zip", executable.parent, package_licenses)
+        subprocess.run([str(core), "version"], check=True, timeout=15, capture_output=True)
         subprocess.run(
             [str(executable), "--smoke-test", "--data-dir", str(build / "test-data")],
             env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
@@ -62,8 +69,6 @@ def main():
         )
         shutil.copy2(DESKTOP / "README.md", archive_root)
         shutil.copy2(DESKTOP / "packaging" / "THIRD-PARTY-NOTICES.md", archive_root)
-        package_licenses = archive_root / "licenses"
-        shutil.copytree(LICENCES, package_licenses)
         if PYTHON_LICENSE.is_file():
             shutil.copy2(PYTHON_LICENSE, package_licenses / "Python-LICENSE.txt")
         else:

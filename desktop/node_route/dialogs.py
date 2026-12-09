@@ -1,15 +1,21 @@
+from PySide6.QtCore import QIODevice, QSaveFile
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QDialog,
     QDialogButtonBox,
+    QComboBox,
+    QFileDialog,
     QGridLayout,
     QLabel,
+    QMessageBox,
     QPushButton,
     QRadioButton,
     QVBoxLayout,
 )
 
 from .demo import FORMATS
+from .verified_export import VERIFIED_FORMATS, render_verified
 
 
 def label(text, style="subtle"):
@@ -17,6 +23,53 @@ def label(text, style="subtle"):
     result.setObjectName(style)
     result.setWordWrap(True)
     return result
+
+
+class VerifiedExportDialog(QDialog):
+    def __init__(self, uris, parent, *, selected_count):
+        super().__init__(parent)
+        self.setWindowTitle("导出真连通过的节点")
+        self.setMinimumWidth(420)
+        self.uris = uris
+        layout = QVBoxLayout(self)
+        layout.addWidget(label(f"已勾选 {selected_count} 条，真连通过 {len(uris)} 条。"))
+        self.formats = QComboBox()
+        self.formats.addItems([name for name, _ in VERIFIED_FORMATS])
+        layout.addWidget(self.formats)
+        self.summary = label("")
+        layout.addWidget(self.summary)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.button(QDialogButtonBox.StandardButton.Close).setText("关闭")
+        buttons.rejected.connect(self.reject)
+        self.copy = buttons.addButton("复制", QDialogButtonBox.ButtonRole.ActionRole)
+        self.copy.clicked.connect(self._copy)
+        self.save = buttons.addButton("保存文件", QDialogButtonBox.ButtonRole.ActionRole)
+        self.save.clicked.connect(self._save)
+        layout.addWidget(buttons)
+        self.formats.currentIndexChanged.connect(self._update)
+        self._update()
+
+    def _update(self):
+        self.content, count = render_verified(self.uris, self.formats.currentIndex())
+        self.summary.setText(f"此格式可导出 {count} / {len(self.uris)} 条。导出内容包含节点凭据。")
+        self.copy.setEnabled(bool(count))
+        self.save.setEnabled(bool(count))
+
+    def _copy(self):
+        QApplication.clipboard().setText(self.content)
+        self.summary.setText("已复制到剪贴板。")
+
+    def _save(self):
+        _, filename = VERIFIED_FORMATS[self.formats.currentIndex()]
+        path, _ = QFileDialog.getSaveFileName(self, "保存节点配置", filename)
+        if not path:
+            return
+        target = QSaveFile(path)
+        data = self.content.encode("utf-8")
+        if not target.open(QIODevice.OpenModeFlag.WriteOnly) or target.write(data) != len(data) or not target.commit():
+            QMessageBox.warning(self, "保存失败", target.errorString())
+            return
+        self.summary.setText("已保存配置文件。")
 
 
 class ExportDialog(QDialog):

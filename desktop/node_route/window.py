@@ -30,9 +30,10 @@ from PySide6.QtWidgets import (
 from . import __version__
 from .collection import normalize_repository
 from .demo import ENTRIES, FORMATS, OWN, benchmark
-from .dialogs import ApplyDialog, ExportDialog, label
+from .dialogs import ApplyDialog, ExportDialog, VerifiedExportDialog, label
 from .entry_test import STATUS_LABELS, proxy_sources
-from .tasks import CollectionWorker, EntryTestWorker
+from .tasks import CollectionWorker, EntryTestWorker, ProtocolTestWorker
+from .verify import PROBE_HOST, VERIFY_LABELS, bundled_core
 
 
 STYLE = """
@@ -147,7 +148,7 @@ def entry_address(host, port):
 
 
 def node_columns(node):
-    _, protocol, host, port, repository, status, latency = node
+    _, protocol, host, port, repository, status, latency, *_ = node
     delay = f"{latency} ms" if latency is not None else "—"
     return entry_address(host, port), protocol, repository, delay, STATUS_LABELS.get(status, "待检测")
 
@@ -158,6 +159,7 @@ class MainWindow(QMainWindow):
         "Cloudflare 优选 IP", "任务记录", "设置", "关于软件",
     )
     ENTRY_LATENCY_COLUMN = 4
+    VERIFICATION_COLUMN = 6
 
     def __init__(self, store):
         super().__init__()
@@ -298,8 +300,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.source_table, 1)
 
     def _nodes(self):
-        layout = self._page(3, "采集完成后自动检测。点击「入口延迟」可切换排序。")
-        self.node_table = table(("勾选", "节点入口", "协议", "来源", "入口延迟", "入口状态"), "nodesTable")
+        layout = self._page(3, "采集后自动检测入口。真连精选通过的节点可以勾选导出。")
+        self.node_table = table(("勾选", "节点入口", "协议", "来源", "入口延迟", "入口状态", "真连结果"), "nodesTable")
         self.node_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.checked_nodes = set()
         self.latency_descending = None
@@ -315,13 +317,16 @@ class MainWindow(QMainWindow):
         self.stop_entry = button("停止检测", self._stop_entry_test)
         self.stop_entry.setEnabled(False)
         self.node_table.itemChanged.connect(self._node_check_changed)
-        export = QPushButton("导出已通过的节点")
-        export.setEnabled(False)
-        export.setToolTip("节点通过真实检测后可导出。")
-        layout.addLayout(row(self.test_pending, self.test_selected, self.stop_entry, export))
+        self.verify_nodes = button("真连精选", self._start_protocol_test, True)
+        self.export_verified = button("导出勾选", self._export_verified)
+        self.export_verified.setToolTip("勾选真连通过的节点即可导出。")
+        layout.addLayout(row(self.test_pending, self.test_selected, self.stop_entry, self.verify_nodes, self.export_verified))
         self.show_excluded = QCheckBox("显示已排除节点")
         self.show_excluded.toggled.connect(self._refresh_node_table)
-        layout.addWidget(self.show_excluded)
+        self.verified_only = QCheckBox("只看真连通过")
+        self.verified_only.toggled.connect(self._refresh_node_table)
+        self.verified_only.toggled.connect(self.show_excluded.setDisabled)
+        layout.addLayout(row(self.show_excluded, self.verified_only))
         self.entry_status = label("入口延迟取决于当前网络。TUN 或 VPN 也可能影响结果。")
         layout.addWidget(self.entry_status)
         self.node_empty = label("还没有采集结果。请先开始采集。")
@@ -389,7 +394,7 @@ class MainWindow(QMainWindow):
         content.addWidget(label("免费开源的本地节点采集与优选工具", "sectionTitle"))
         content.addWidget(label(
             "已接入公开 GitHub 采集、解析、去重、本地入库和 TCP 入口检测。"
-            "节点协议连接验证、优选与导出尚待接入。"
+            "可对入口通过的节点做协议连接验证，并导出通过的节点。优选 IP 提供交互预览。"
         ))
         content.addWidget(label("Python · PySide6 / Qt Widgets · SQLite"))
         layout.addWidget(card)
@@ -605,8 +610,25 @@ class MainWindow(QMainWindow):
 
     def _update_entry_actions(self):
         idle = not self._task_running()
+        selected = self._checked_fingerprints()
         self.test_pending.setEnabled(idle and self.store.pending_entry_count() > 0)
-        self.test_selected.setEnabled(idle and bool(self._checked_fingerprints()))
+        self.test_selected.setEnabled(idle and bool(selected))
+        self.verify_nodes.setEnabled(idle and self.node_table.rowCount() > 0)
+        has_verified_selection = any(
+            self.node_table.item(index, 0).checkState() == Qt.CheckState.Checked
+            and self.node_table.item(index, self.VERIFICATION_COLUMN).data(Qt.ItemDataRole.UserRole)
+            for index in range(self.node_table.rowCount())
+        )
+        self.export_verified.setEnabled(idle and has_verified_selection)
+
+    def _export_verified(self):
+        links = self.store.verified_links(self._checked_fingerprints())
+        if not links:
+            QMessageBox.information(self, "暂无可导出节点", "请勾选真连通过的节点。")
+            return
+        dialog = VerifiedExportDialog(links, self, selected_count=len(self._checked_fingerprints()))
+        dialog.exec()
+        dialog.deleteLater()
 
     def _test_selected(self):
         selected = self._checked_fingerprints()
@@ -641,13 +663,42 @@ class MainWindow(QMainWindow):
         self.entry_status.setText(f"正在检测入口 · 已处理 0 / {len(candidates)} 条")
         self.status.setText("正在进行本机入口检测")
         worker = EntryTestWorker(self.store, candidates, self)
+        self._start_node_worker(worker, self._entry_progress, self._entry_outcome)
+
+    def _start_node_worker(self, worker, progress, outcome):
         self.entry_worker = worker
-        worker.progress.connect(self._entry_progress)
-        worker.outcome.connect(self._entry_outcome)
+        worker.progress.connect(progress)
+        worker.outcome.connect(outcome)
         worker.finished.connect(self._release_entry_test)
         self._update_start_buttons()
         self.stop_entry.setEnabled(True)
         worker.start()
+
+    def _start_protocol_test(self):
+        if self._task_running():
+            return
+        candidates = self.store.verification_candidates(self._checked_fingerprints() or None)
+        if not candidates:
+            QMessageBox.information(self, "没有待精选节点", "请先检测入口，或勾选入口可达的节点重新验证。")
+            return
+        core = bundled_core()
+        if not core.is_file():
+            QMessageBox.warning(self, "缺少检测核心", "请完整解压节点航线发行包后运行。")
+            return
+        notice = f"将通过 {len(candidates)} 条候选节点访问 {PROBE_HOST}，使用临时本机进程进行验证。"
+        if proxy_sources():
+            notice += "\n检测到系统代理配置，TUN 或 VPN 可能影响结果。"
+        proceed = QMessageBox.question(
+            self, "开始真连精选", notice,
+            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel,
+        )
+        if proceed != QMessageBox.StandardButton.Ok:
+            return
+        self._start_log()
+        self._append_log(f"开始真连精选 · {len(candidates)} 条 · {PROBE_HOST}")
+        self._protocol_progress(0, len(candidates), 0)
+        worker = ProtocolTestWorker(self.store, candidates, core, self)
+        self._start_node_worker(worker, self._protocol_progress, self._protocol_outcome)
 
     def _confirm_entry_test(self, sources):
         dialog = QMessageBox(self)
@@ -669,7 +720,30 @@ class MainWindow(QMainWindow):
         if self.entry_worker is not None:
             self.stop_entry.setEnabled(False)
             self.entry_worker.cancel()
-            self.entry_status.setText("正在结束入口检测，已完成的结果会保留。")
+            self.entry_status.setText("正在结束检测，已完成的结果会保留。")
+
+    def _protocol_progress(self, done, total, passed):
+        if self.stop_entry.isEnabled() or done == 0:
+            detail = f"真连精选 · 已处理 {done} / {total} 条，通过 {passed} 条"
+            self.entry_status.setText(detail)
+            self.status.setText(detail)
+
+    def _protocol_outcome(self, state, done, total, passed):
+        detail = f"真连精选{state} · 已处理 {done} / {total} 条，通过 {passed} 条"
+        self.entry_status.setText(detail)
+        self.status.setText(detail)
+        self._append_log(detail)
+        task = self.entry_worker.task
+        details = []
+        for fingerprint, _, protocol, host, port in task.candidates:
+            result = task.results.get(fingerprint)
+            if result:
+                latency = f" · {result.latency_ms} ms" if result.latency_ms is not None else ""
+                details.append(f"{entry_address(host, port)} · {protocol} · {VERIFY_LABELS[result.status]}{latency}")
+        self.store.record_task("真连精选", state, detail, "\n".join(self.logs + details))
+        self.stop_entry.setEnabled(False)
+        self._refresh_nodes()
+        self._refresh_history()
 
     def _entry_progress(self, done, total, reachable):
         if self.stop_entry.isEnabled():
@@ -730,17 +804,29 @@ class MainWindow(QMainWindow):
 
     def _refresh_node_table(self):
         nodes = self.store.entry_overview(
-            latency_descending=self.latency_descending, include_excluded=self.show_excluded.isChecked()
+            latency_descending=self.latency_descending, include_excluded=self.show_excluded.isChecked(),
+            include_verification=True, verified_only=self.verified_only.isChecked(),
         )
-        self.node_empty.setText(
-            "当前列表没有节点。可开始采集，或勾选「显示已排除节点」。"
-            if not self.show_excluded.isChecked() else "还没有采集结果。请先开始采集。"
-        )
+        if self.verified_only.isChecked():
+            self.node_empty.setText("当前没有真连通过的节点。可关闭筛选，为入口可达的节点执行真连精选。")
+        elif not self.show_excluded.isChecked():
+            self.node_empty.setText("当前列表没有节点。可开始采集，或勾选「显示已排除节点」。")
+        else:
+            self.node_empty.setText("还没有采集结果。请先开始采集。")
         self.node_empty.setVisible(not nodes)
         self.node_table.blockSignals(True)
         try:
             self.node_table.clearSelection()
-            fill_table(self.node_table, [("", *node_columns(node)) for node in nodes])
+            rows = []
+            for node in nodes:
+                status, latency = node[-2:]
+                if node[5] != "reachable":
+                    status, latency = None, None
+                result = VERIFY_LABELS.get(status, "待真连")
+                if latency is not None:
+                    result += f" · {latency} ms"
+                rows.append(("", *node_columns(node), result))
+            fill_table(self.node_table, rows)
             for index, node in enumerate(nodes):
                 fingerprint = node[0]
                 item = self.node_table.item(index, 0)
@@ -748,6 +834,8 @@ class MainWindow(QMainWindow):
                 item.setData(Qt.ItemDataRole.UserRole, fingerprint)
                 state = Qt.CheckState.Checked if fingerprint in self.checked_nodes else Qt.CheckState.Unchecked
                 item.setCheckState(state)
+                verified = node[5] == "reachable" and node[-2] == "passed"
+                self.node_table.item(index, self.VERIFICATION_COLUMN).setData(Qt.ItemDataRole.UserRole, verified)
         finally:
             self.node_table.blockSignals(False)
         self._update_entry_actions()

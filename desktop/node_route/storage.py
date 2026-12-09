@@ -43,6 +43,12 @@ class Store:
                     latency_ms INTEGER,
                     checked_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS protocol_checks (
+                    fingerprint TEXT PRIMARY KEY REFERENCES collected_nodes(fingerprint),
+                    status TEXT NOT NULL,
+                    latency_ms INTEGER,
+                    checked_at TEXT NOT NULL
+                );
                 """
             )
             seed = db.execute("INSERT OR IGNORE INTO settings VALUES ('sources_initialized', '1')")
@@ -99,24 +105,31 @@ class Store:
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute("SELECT COUNT(*) FROM collected_nodes").fetchone()[0]
 
-    def entry_overview(self, limit=1000, *, latency_descending=None, include_excluded=True):
+    def entry_overview(
+        self, limit=1000, *, latency_descending=None, include_excluded=True,
+        include_verification=False, verified_only=False,
+    ):
         order = "n.rowid DESC"
         if latency_descending is not None:
             direction = "DESC" if latency_descending else "ASC"
             order = f"c.latency_ms IS NULL, c.latency_ms {direction}, n.rowid DESC"
         parameters = (limit,)
         filter_clause = ""
-        if not include_excluded:
+        if verified_only:
+            filter_clause = "WHERE c.status = 'reachable' AND p.status = 'passed'"
+        elif not include_excluded:
             placeholders = ", ".join("?" for _ in EXCLUDED_STATUSES)
             filter_clause = f"WHERE c.status IS NULL OR c.status NOT IN ({placeholders})"
             parameters = (*EXCLUDED_STATUSES, limit)
+        verification = ", p.status, p.latency_ms" if include_verification else ""
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute(
                 f"""
                 SELECT n.fingerprint, n.protocol, n.host, n.port, n.repository,
-                       c.status, c.latency_ms
+                       c.status, c.latency_ms{verification}
                 FROM collected_nodes AS n
                 LEFT JOIN entry_checks AS c ON c.fingerprint = n.fingerprint
+                LEFT JOIN protocol_checks AS p ON p.fingerprint = n.fingerprint
                 {filter_clause}
                 ORDER BY {order} LIMIT ?
                 """,
@@ -151,6 +164,53 @@ class Store:
                 )
                 """
             ).fetchone()[0]
+
+    def verification_candidates(self, selected=None):
+        query = """
+            SELECT n.fingerprint, n.uri, n.protocol, n.host, n.port
+            FROM collected_nodes AS n
+            JOIN entry_checks AS c ON c.fingerprint = n.fingerprint
+            WHERE c.status = 'reachable'
+        """
+        with closing(sqlite3.connect(self.path)) as db:
+            if selected is None:
+                return db.execute(query + """
+                    AND NOT EXISTS (
+                        SELECT 1 FROM protocol_checks AS p
+                        WHERE p.fingerprint = n.fingerprint AND p.status = 'passed'
+                    )
+                    ORDER BY n.rowid DESC
+                """).fetchall()
+            return [row for fingerprint in selected for row in db.execute(query + " AND n.fingerprint = ?", (fingerprint,))]
+
+    def verified_links(self, selected):
+        with closing(sqlite3.connect(self.path)) as db:
+            return [
+                uri
+                for fingerprint in selected
+                for (uri,) in db.execute(
+                    """
+                    SELECT n.uri FROM collected_nodes AS n
+                    JOIN entry_checks AS c ON n.fingerprint = c.fingerprint
+                    JOIN protocol_checks AS p ON n.fingerprint = p.fingerprint
+                    WHERE n.fingerprint = ? AND c.status = 'reachable' AND p.status = 'passed'
+                    """,
+                    (fingerprint,),
+                )
+            ]
+
+    def record_verification(self, fingerprint, result):
+        timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute(
+                """
+                INSERT INTO protocol_checks (fingerprint, status, latency_ms, checked_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(fingerprint) DO UPDATE SET status = excluded.status,
+                    latency_ms = excluded.latency_ms, checked_at = excluded.checked_at
+                """,
+                (fingerprint, result.status, result.latency_ms, timestamp),
+            )
 
     def record_entry_checks(self, fingerprints, result):
         timestamp = datetime.now().astimezone().isoformat(timespec="seconds")

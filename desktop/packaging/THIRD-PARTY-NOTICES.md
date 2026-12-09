@@ -14,3 +14,4 @@
 - [CPython 源码](https://github.com/python/cpython)
 - [PyInstaller 6.19.0 源码](https://github.com/pyinstaller/pyinstaller/tree/v6.19.0)
 - [PyYAML 6.0.3 源码](https://github.com/yaml/pyyaml/tree/6.0.3)
+- [Xray-core v26.11.9 对应源码](https://github.com/XTLS/Xray-core/tree/v26.11.9)。MPL-2.0，随附 `licenses/Xray-MPL-2.0.txt`。
