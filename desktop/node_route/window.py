@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QItemSelection, QItemSelectionModel, QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -142,11 +142,19 @@ def fill_table(widget, rows):
             widget.setItem(index, column, item)
 
 
+def node_columns(node):
+    _, protocol, host, port, repository, status, latency = node
+    address = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    delay = f"{latency} ms" if latency is not None else "—"
+    return address, protocol, repository, delay, STATUS_LABELS.get(status, "待检测")
+
+
 class MainWindow(QMainWindow):
     PAGE_NAMES = (
         "工作台", "节点采集", "采集源", "节点管理",
         "Cloudflare 优选 IP", "任务记录", "设置", "关于软件",
     )
+    ENTRY_LATENCY_COLUMN = 3
 
     def __init__(self, store):
         super().__init__()
@@ -287,9 +295,15 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.source_table, 1)
 
     def _nodes(self):
-        layout = self._page(3, "采集完成后自动测试本机到节点入口的连接和延迟。")
+        layout = self._page(3, "采集完成后自动检测。点击「入口延迟」可切换排序。")
         self.node_table = table(("节点入口", "协议", "来源", "入口延迟", "入口状态"), "nodesTable")
         self.node_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.latency_descending = None
+        header = self.node_table.horizontalHeader()
+        header.setSectionsClickable(True)
+        header.setSortIndicatorShown(False)
+        header.sectionClicked.connect(self._sort_entry_latency)
+        self.node_table.horizontalHeaderItem(self.ENTRY_LATENCY_COLUMN).setToolTip("点击切换延迟从低到高或从高到低")
         self.test_pending = button("检测待检测节点", lambda: self._start_entry_test(), True)
         self.test_selected = button("复测选中", self._test_selected)
         self.stop_entry = button("停止检测", self._stop_entry_test)
@@ -585,14 +599,19 @@ class MainWindow(QMainWindow):
             return
         candidates = self.store.entry_candidates(selected)
         if not candidates:
+            if automatic:
+                self._append_log("本轮没有待检测的节点。")
             return
 
         sources = proxy_sources()
-        if sources and not self._confirm_entry_test(sources):
-            self.entry_status.setText("已暂缓检测。可以稍后从节点管理页重新开始。")
-            self.status.setText("已暂缓入口检测")
-            self._append_log("警告 · 检测到代理配置，用户暂缓入口检测。")
-            return
+        if sources:
+            self.entry_status.setText("等待确认代理设置后开始检测。")
+            self.status.setText("等待确认是否继续入口检测")
+            if not self._confirm_entry_test(sources):
+                self.entry_status.setText("已暂缓检测。可以稍后从节点管理页重新开始。")
+                self.status.setText("已暂缓入口检测")
+                self._append_log("警告 · 检测到代理配置，用户暂缓入口检测。")
+                return
 
         if not automatic:
             self._start_log()
@@ -657,7 +676,6 @@ class MainWindow(QMainWindow):
             self.close()
 
     def _refresh_nodes(self):
-        nodes = self.store.entry_overview()
         total = self.store.node_count()
         self.overview.setText("本地采集结果" if total else "开始采集")
         self.overview_detail.setText(
@@ -669,17 +687,35 @@ class MainWindow(QMainWindow):
         self.home_nodes.setVisible(bool(total))
         self.home_result_actions.setVisible(bool(total))
         self.node_empty.setVisible(not total)
-        rows = []
-        for _, proto, host, port, repo, status, latency in nodes:
-            address = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-            rows.append((address, proto, repo, f"{latency} ms" if latency is not None else "—",
-                         STATUS_LABELS.get(status, "待检测")))
-        fill_table(self.home_nodes, [(row[0], row[1], row[4]) for row in rows[:5]])
+        recent = map(node_columns, self.store.entry_overview(limit=5))
+        fill_table(self.home_nodes, [(address, protocol, status) for address, protocol, _, _, status in recent])
+        self._refresh_node_table()
+
+    def _sort_entry_latency(self, column):
+        if column == self.ENTRY_LATENCY_COLUMN:
+            self.latency_descending = self.latency_descending is False
+            self._refresh_node_table()
+        header = self.node_table.horizontalHeader()
+        order = Qt.SortOrder.DescendingOrder if self.latency_descending else Qt.SortOrder.AscendingOrder
+        header.setSortIndicator(self.ENTRY_LATENCY_COLUMN, order)
+        header.setSortIndicatorShown(self.latency_descending is not None)
+
+    def _refresh_node_table(self):
+        selected = set(self._selected_fingerprints())
+        nodes = self.store.entry_overview(latency_descending=self.latency_descending)
         self.node_table.blockSignals(True)
         try:
-            fill_table(self.node_table, rows)
+            self.node_table.clearSelection()
+            fill_table(self.node_table, [node_columns(node) for node in nodes])
+            selection = QItemSelection()
+            model = self.node_table.model()
             for index, node in enumerate(nodes):
                 self.node_table.item(index, 0).setData(Qt.ItemDataRole.UserRole, node[0])
+                if node[0] in selected:
+                    row_index = model.index(index, 0)
+                    selection.select(row_index, row_index)
+            flags = QItemSelectionModel.SelectionFlag
+            self.node_table.selectionModel().select(selection, flags.Select | flags.Rows)
         finally:
             self.node_table.blockSignals(False)
         self._update_entry_actions()

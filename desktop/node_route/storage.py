@@ -97,15 +97,19 @@ class Store:
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute("SELECT COUNT(*) FROM collected_nodes").fetchone()[0]
 
-    def entry_overview(self, limit=1000):
+    def entry_overview(self, limit=1000, *, latency_descending=None):
+        order = "n.rowid DESC"
+        if latency_descending is not None:
+            direction = "DESC" if latency_descending else "ASC"
+            order = f"c.latency_ms IS NULL, c.latency_ms {direction}, n.rowid DESC"
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute(
-                """
+                f"""
                 SELECT n.fingerprint, n.protocol, n.host, n.port, n.repository,
                        c.status, c.latency_ms
                 FROM collected_nodes AS n
                 LEFT JOIN entry_checks AS c ON c.fingerprint = n.fingerprint
-                ORDER BY n.rowid DESC LIMIT ?
+                ORDER BY {order} LIMIT ?
                 """,
                 (limit,),
             ).fetchall()
