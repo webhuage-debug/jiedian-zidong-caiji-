@@ -31,7 +31,8 @@ from . import __version__
 from .collection import normalize_repository
 from .demo import ENTRIES, FORMATS, OWN, benchmark
 from .dialogs import ApplyDialog, ExportDialog, label
-from .tasks import CollectionWorker
+from .entry_test import STATUS_LABELS, proxy_sources
+from .tasks import CollectionWorker, EntryTestWorker
 
 
 STYLE = """
@@ -151,6 +152,9 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.store = store
         self.collection = None
+        self.entry_worker = None
+        self.auto_test_entries = False
+        self.entry_log_start = 0
         self.closing_after_task = False
         self.preferred_format = int(self.store.setting("preferred_format", "0"))
         self.node_to_optimize = None
@@ -231,7 +235,7 @@ class MainWindow(QMainWindow):
         self.navigation.button(index).setChecked(True)
 
     def _home(self):
-        layout = self._page(0, "从已启用的公开 GitHub 来源采集节点。")
+        layout = self._page(0, "从已启用的公开 GitHub 来源采集节点，并自动检测入口。")
         hero, body = panel()
         self.overview = label("", "sectionTitle")
         body.addWidget(self.overview)
@@ -253,7 +257,7 @@ class MainWindow(QMainWindow):
         layout.addStretch()
 
     def _collection(self):
-        layout = self._page(1, "读取公开 GitHub 文件，解析、去重并保存到本机。")
+        layout = self._page(1, "读取公开 GitHub 文件，解析、去重并保存到本机。完成后检测节点入口。")
         frame, body = panel()
         self.phase = label("等待开始", "sectionTitle")
         self.counts = label("开始采集后会显示进度。")
@@ -283,13 +287,20 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.source_table, 1)
 
     def _nodes(self):
-        layout = self._page(3, "已入库的候选节点。当前版本将它们标为待检测。")
-        self.node_table = table(("节点入口", "协议", "来源", "状态"), "nodesTable")
+        layout = self._page(3, "采集完成后自动测试本机到节点入口的连接和延迟。")
+        self.node_table = table(("节点入口", "协议", "来源", "入口延迟", "入口状态"), "nodesTable")
         self.node_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.test_pending = button("检测待检测节点", lambda: self._start_entry_test(), True)
+        self.test_selected = button("复测选中", self._test_selected)
+        self.stop_entry = button("停止检测", self._stop_entry_test)
+        self.stop_entry.setEnabled(False)
+        self.node_table.itemSelectionChanged.connect(self._update_entry_actions)
         export = QPushButton("导出已通过的节点")
         export.setEnabled(False)
         export.setToolTip("节点通过真实检测后可导出。")
-        layout.addLayout(row(export))
+        layout.addLayout(row(self.test_pending, self.test_selected, self.stop_entry, export))
+        self.entry_status = label("入口延迟取决于当前网络。TUN 或 VPN 也可能影响结果。")
+        layout.addWidget(self.entry_status)
         self.node_empty = label("还没有采集结果。请先开始采集。")
         layout.addWidget(self.node_empty)
         layout.addWidget(self.node_table, 1)
@@ -354,8 +365,8 @@ class MainWindow(QMainWindow):
         card, content = panel()
         content.addWidget(label("免费开源的本地节点采集与优选工具", "sectionTitle"))
         content.addWidget(label(
-            "已接入公开 GitHub 采集、解析、去重与本地入库。"
-            "真实节点检测、优选与导出尚待接入。"
+            "已接入公开 GitHub 采集、解析、去重、本地入库和 TCP 入口检测。"
+            "节点协议连接验证、优选与导出尚待接入。"
         ))
         content.addWidget(label("Python · PySide6 / Qt Widgets · SQLite"))
         layout.addWidget(card)
@@ -438,7 +449,7 @@ class MainWindow(QMainWindow):
         self._update_start_buttons()
 
     def _update_source_actions(self):
-        is_idle = self.collection is None
+        is_idle = not self._task_running()
         selected = bool(self.source_table.selectionModel().selectedRows())
         self.source_add.setEnabled(is_idle)
         self.source_toggle.setEnabled(selected and is_idle)
@@ -479,21 +490,26 @@ class MainWindow(QMainWindow):
         self.preferred_format = index
         self.store.set_setting("preferred_format", str(index))
 
+    def _task_running(self):
+        return self.collection is not None or self.entry_worker is not None
+
     def _update_start_buttons(self):
         has_sources = any(enabled for _, enabled in self.source_rows)
-        can_start = has_sources and self.collection is None
+        is_idle = not self._task_running()
+        can_start = has_sources and is_idle
         self.home_start.setEnabled(can_start)
         self.collect_start.setEnabled(can_start)
         self.home_start.setToolTip("" if has_sources else "请先在采集源中启用一个来源。")
         self.collect_start.setToolTip(self.home_start.toolTip())
-        self.test_ips_button.setEnabled(self.collection is None)
-        self.own_ip.setEnabled(self.collection is None)
+        self.test_ips_button.setEnabled(is_idle)
+        self.own_ip.setEnabled(is_idle)
         self._update_ip_actions()
         self._update_source_actions()
+        self._update_entry_actions()
 
     def start_collection(self):
         repositories = [repo for repo, enabled in self.source_rows if enabled]
-        if self.collection is not None or not repositories:
+        if self._task_running() or not repositories:
             return
         self.navigate(1)
         self._start_log()
@@ -520,6 +536,7 @@ class MainWindow(QMainWindow):
         self.status.setText(title)
         self.counts.setText(detail)
         self.progress.setValue(step)
+
     def _collection_outcome(self, state, inserted, duplicates, failures):
         detail = f"新增 {inserted} 条待检测，跳过 {duplicates} 条重复"
         if failures:
@@ -531,6 +548,7 @@ class MainWindow(QMainWindow):
         self.store.record_task("节点采集", state, detail, "\n".join(self.logs))
         self.stop.setEnabled(False)
         self._refresh_nodes()
+        self.auto_test_entries = state == "已完成"
         if state == "已完成" and self.pages.currentIndex() == 1:
             self.navigate(3)
         self._refresh_history()
@@ -541,24 +559,130 @@ class MainWindow(QMainWindow):
         self._update_start_buttons()
         if self.closing_after_task:
             self.close()
+        elif self.auto_test_entries:
+            self.auto_test_entries = False
+            self._start_entry_test(automatic=True)
+
+    def _selected_fingerprints(self):
+        return [
+            self.node_table.item(index.row(), 0).data(Qt.ItemDataRole.UserRole)
+            for index in self.node_table.selectionModel().selectedRows()
+            if self.node_table.item(index.row(), 0) is not None
+        ]
+
+    def _update_entry_actions(self):
+        idle = not self._task_running()
+        self.test_pending.setEnabled(idle and self.store.pending_entry_count() > 0)
+        self.test_selected.setEnabled(idle and bool(self._selected_fingerprints()))
+
+    def _test_selected(self):
+        selected = self._selected_fingerprints()
+        if selected:
+            self._start_entry_test(selected)
+
+    def _start_entry_test(self, selected=None, automatic=False):
+        if self._task_running():
+            return
+        candidates = self.store.entry_candidates(selected)
+        if not candidates:
+            return
+
+        sources = proxy_sources()
+        if sources and not self._confirm_entry_test(sources):
+            self.entry_status.setText("已暂缓检测。可以稍后从节点管理页重新开始。")
+            self.status.setText("已暂缓入口检测")
+            self._append_log("警告 · 检测到代理配置，用户暂缓入口检测。")
+            return
+
+        if not automatic:
+            self._start_log()
+        self.entry_log_start = len(self.logs)
+        if sources:
+            self._append_log("警告 · 检测到代理配置，本轮继续检测。")
+        self._append_log(f"开始本机入口检测 · {len(candidates)} 条候选节点。")
+        self.entry_status.setText(f"正在检测入口 · 已处理 0 / {len(candidates)} 条")
+        self.status.setText("正在进行本机入口检测")
+        worker = EntryTestWorker(self.store, candidates, self)
+        self.entry_worker = worker
+        worker.progress.connect(self._entry_progress)
+        worker.outcome.connect(self._entry_outcome)
+        worker.finished.connect(self._release_entry_test)
+        self._update_start_buttons()
+        self.stop_entry.setEnabled(True)
+        worker.start()
+
+    def _confirm_entry_test(self, sources):
+        dialog = QMessageBox(self)
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setWindowTitle("检测到代理配置")
+        dialog.setText("已配置" + "、".join(sources) + "。")
+        dialog.setInformativeText(
+            "入口检测从本机发起 TCP 连接。如果正在使用 TUN 或 VPN，结果可能受当前线路影响。"
+            "可以继续检测，也可以调整网络后再测。"
+        )
+        proceed = dialog.addButton("继续检测", QMessageBox.ButtonRole.AcceptRole)
+        later = dialog.addButton("稍后检测", QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(later)
+        dialog.setEscapeButton(later)
+        dialog.exec()
+        return dialog.clickedButton() is proceed
+
+    def _stop_entry_test(self):
+        if self.entry_worker is not None:
+            self.stop_entry.setEnabled(False)
+            self.entry_worker.cancel()
+            self.entry_status.setText("正在结束入口检测，已完成的结果会保留。")
+
+    def _entry_progress(self, done, total, reachable):
+        if self.stop_entry.isEnabled():
+            detail = f"入口检测 · 已处理 {done} / {total} 条，可达 {reachable} 条"
+            self.entry_status.setText(detail)
+            self.status.setText(detail)
+
+    def _entry_outcome(self, state, done, total, reachable):
+        detail = f"入口检测{state} · 已处理 {done} / {total} 条，可达 {reachable} 条"
+        self.entry_status.setText(detail)
+        self.status.setText(detail)
+        self._append_log(("错误 · " if state == "失败" else "") + detail + "。")
+        self.store.record_task("本机入口检测", state, detail, "\n".join(self.logs[self.entry_log_start:]))
+        self.stop_entry.setEnabled(False)
+        self._refresh_nodes()
+        self._refresh_history()
+
+    def _release_entry_test(self):
+        self.entry_worker.deleteLater()
+        self.entry_worker = None
+        self._update_start_buttons()
+        if self.closing_after_task:
+            self.close()
 
     def _refresh_nodes(self):
-        nodes = self.store.nodes()
+        nodes = self.store.entry_overview()
         total = self.store.node_count()
         self.overview.setText("本地采集结果" if total else "开始采集")
         self.overview_detail.setText(
-            "采集结果已保存，等待后续检测。" if total
-            else "使用已启用的公开来源，软件会自动解析和去重。"
+            "查看已保存的节点和入口检测结果。" if total
+            else "软件会使用已启用的来源采集、去重并检测节点入口。"
         )
         self.node_total.setText(str(total))
         self.metrics.setVisible(bool(total))
         self.home_nodes.setVisible(bool(total))
         self.home_result_actions.setVisible(bool(total))
         self.node_empty.setVisible(not total)
-        fill_table(self.home_nodes, [(f"{host}:{port}", proto, "待检测") for proto, host, port, _ in nodes[:5]])
-        fill_table(self.node_table, [
-            (f"{host}:{port}", proto, repo, "待检测") for proto, host, port, repo in nodes
-        ])
+        rows = []
+        for _, proto, host, port, repo, status, latency in nodes:
+            address = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+            rows.append((address, proto, repo, f"{latency} ms" if latency is not None else "—",
+                         STATUS_LABELS.get(status, "待检测")))
+        fill_table(self.home_nodes, [(row[0], row[1], row[4]) for row in rows[:5]])
+        self.node_table.blockSignals(True)
+        try:
+            fill_table(self.node_table, rows)
+            for index, node in enumerate(nodes):
+                self.node_table.item(index, 0).setData(Qt.ItemDataRole.UserRole, node[0])
+        finally:
+            self.node_table.blockSignals(False)
+        self._update_entry_actions()
 
     def export_nodes(self, nodes, version="原节点"):
         dialog = ExportDialog(nodes, version, self.preferred_format, self)
@@ -579,7 +703,7 @@ class MainWindow(QMainWindow):
         self._append_log("得到 3 条优选 IP 示例。")
 
     def _update_ip_actions(self):
-        self.apply_ip.setEnabled(self.collection is None and self.ip_table.currentRow() >= 0)
+        self.apply_ip.setEnabled(not self._task_running() and self.ip_table.currentRow() >= 0)
 
     def _apply_ip(self):
         index = self.ip_table.currentRow()
@@ -626,10 +750,11 @@ class MainWindow(QMainWindow):
             self.log_toggle.setChecked(True)
 
     def closeEvent(self, event):
-        if self.collection is not None:
+        if self._task_running():
             self.closing_after_task = True
             self.stop_collection()
-            self.status.setText("正在结束当前采集，请稍候。")
+            self._stop_entry_test()
+            self.status.setText("正在结束当前任务，请稍候。")
             event.ignore()
             return
         super().closeEvent(event)

@@ -35,6 +35,12 @@ class Store:
                     repository TEXT NOT NULL,
                     collected_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS entry_checks (
+                    fingerprint TEXT PRIMARY KEY REFERENCES collected_nodes(fingerprint),
+                    status TEXT NOT NULL,
+                    latency_ms INTEGER,
+                    checked_at TEXT NOT NULL
+                );
                 """
             )
             seed = db.execute("INSERT OR IGNORE INTO settings VALUES ('sources_initialized', '1')")
@@ -90,6 +96,61 @@ class Store:
     def node_count(self):
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute("SELECT COUNT(*) FROM collected_nodes").fetchone()[0]
+
+    def entry_overview(self, limit=1000):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute(
+                """
+                SELECT n.fingerprint, n.protocol, n.host, n.port, n.repository,
+                       c.status, c.latency_ms
+                FROM collected_nodes AS n
+                LEFT JOIN entry_checks AS c ON c.fingerprint = n.fingerprint
+                ORDER BY n.rowid DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+
+    def entry_candidates(self, selected=None):
+        columns = "SELECT n.fingerprint, n.uri, n.protocol, n.host, n.port FROM collected_nodes AS n"
+        with closing(sqlite3.connect(self.path)) as db:
+            if selected is None:
+                return db.execute(
+                    columns + """
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM entry_checks AS c WHERE c.fingerprint = n.fingerprint
+                    )
+                    ORDER BY n.rowid DESC
+                    """
+                ).fetchall()
+            return [
+                row
+                for fingerprint in selected
+                for row in db.execute(columns + " WHERE n.fingerprint = ?", (fingerprint,))
+            ]
+
+    def pending_entry_count(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute(
+                """
+                SELECT COUNT(*) FROM collected_nodes AS n
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM entry_checks AS c WHERE c.fingerprint = n.fingerprint
+                )
+                """
+            ).fetchone()[0]
+
+    def record_entry_checks(self, fingerprints, result):
+        timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.executemany(
+                """
+                INSERT INTO entry_checks (fingerprint, status, latency_ms, checked_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(fingerprint) DO UPDATE SET status = excluded.status,
+                    latency_ms = excluded.latency_ms, checked_at = excluded.checked_at
+                """,
+                [(fingerprint, result.status, result.latency_ms, timestamp) for fingerprint in fingerprints],
+            )
 
     def setting(self, name, default):
         with closing(sqlite3.connect(self.path)) as db:
