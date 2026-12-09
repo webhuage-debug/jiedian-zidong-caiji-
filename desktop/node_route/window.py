@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from PySide6.QtCore import QItemSelection, QItemSelectionModel, QSize, Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -157,7 +157,7 @@ class MainWindow(QMainWindow):
         "工作台", "节点采集", "采集源", "节点管理",
         "Cloudflare 优选 IP", "任务记录", "设置", "关于软件",
     )
-    ENTRY_LATENCY_COLUMN = 3
+    ENTRY_LATENCY_COLUMN = 4
 
     def __init__(self, store):
         super().__init__()
@@ -299,19 +299,22 @@ class MainWindow(QMainWindow):
 
     def _nodes(self):
         layout = self._page(3, "采集完成后自动检测。点击「入口延迟」可切换排序。")
-        self.node_table = table(("节点入口", "协议", "来源", "入口延迟", "入口状态"), "nodesTable")
-        self.node_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.node_table = table(("勾选", "节点入口", "协议", "来源", "入口延迟", "入口状态"), "nodesTable")
+        self.node_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.checked_nodes = set()
         self.latency_descending = None
         header = self.node_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         header.setSectionsClickable(True)
         header.setSortIndicatorShown(False)
         header.sectionClicked.connect(self._sort_entry_latency)
         self.node_table.horizontalHeaderItem(self.ENTRY_LATENCY_COLUMN).setToolTip("点击切换延迟从低到高或从高到低")
         self.test_pending = button("检测待检测节点", lambda: self._start_entry_test(), True)
-        self.test_selected = button("复测选中", self._test_selected)
+        self.test_selected = button("复测已勾选", self._test_selected)
         self.stop_entry = button("停止检测", self._stop_entry_test)
         self.stop_entry.setEnabled(False)
-        self.node_table.itemSelectionChanged.connect(self._update_entry_actions)
+        self.node_table.itemChanged.connect(self._node_check_changed)
         export = QPushButton("导出已通过的节点")
         export.setEnabled(False)
         export.setToolTip("节点通过真实检测后可导出。")
@@ -586,20 +589,27 @@ class MainWindow(QMainWindow):
             self.auto_test_entries = False
             self._start_entry_test(automatic=True)
 
-    def _selected_fingerprints(self):
-        return [
-            self.node_table.item(index.row(), 0).data(Qt.ItemDataRole.UserRole)
-            for index in self.node_table.selectionModel().selectedRows()
-            if self.node_table.item(index.row(), 0) is not None
-        ]
+    def _node_check_changed(self, item):
+        if item.column() != 0:
+            return
+        fingerprint = item.data(Qt.ItemDataRole.UserRole)
+        if item.checkState() == Qt.CheckState.Checked:
+            self.checked_nodes.add(fingerprint)
+        else:
+            self.checked_nodes.discard(fingerprint)
+        self._update_entry_actions()
+
+    def _checked_fingerprints(self):
+        checkboxes = (self.node_table.item(index, 0) for index in range(self.node_table.rowCount()))
+        return [item.data(Qt.ItemDataRole.UserRole) for item in checkboxes if item.checkState() == Qt.CheckState.Checked]
 
     def _update_entry_actions(self):
         idle = not self._task_running()
         self.test_pending.setEnabled(idle and self.store.pending_entry_count() > 0)
-        self.test_selected.setEnabled(idle and bool(self._selected_fingerprints()))
+        self.test_selected.setEnabled(idle and bool(self._checked_fingerprints()))
 
     def _test_selected(self):
-        selected = self._selected_fingerprints()
+        selected = self._checked_fingerprints()
         if selected:
             self._start_entry_test(selected)
 
@@ -719,7 +729,6 @@ class MainWindow(QMainWindow):
         header.setSortIndicatorShown(self.latency_descending is not None)
 
     def _refresh_node_table(self):
-        selected = set(self._selected_fingerprints())
         nodes = self.store.entry_overview(
             latency_descending=self.latency_descending, include_excluded=self.show_excluded.isChecked()
         )
@@ -731,16 +740,14 @@ class MainWindow(QMainWindow):
         self.node_table.blockSignals(True)
         try:
             self.node_table.clearSelection()
-            fill_table(self.node_table, [node_columns(node) for node in nodes])
-            selection = QItemSelection()
-            model = self.node_table.model()
+            fill_table(self.node_table, [("", *node_columns(node)) for node in nodes])
             for index, node in enumerate(nodes):
-                self.node_table.item(index, 0).setData(Qt.ItemDataRole.UserRole, node[0])
-                if node[0] in selected:
-                    row_index = model.index(index, 0)
-                    selection.select(row_index, row_index)
-            flags = QItemSelectionModel.SelectionFlag
-            self.node_table.selectionModel().select(selection, flags.Select | flags.Rows)
+                fingerprint = node[0]
+                item = self.node_table.item(index, 0)
+                item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setData(Qt.ItemDataRole.UserRole, fingerprint)
+                state = Qt.CheckState.Checked if fingerprint in self.checked_nodes else Qt.CheckState.Unchecked
+                item.setCheckState(state)
         finally:
             self.node_table.blockSignals(False)
         self._update_entry_actions()
