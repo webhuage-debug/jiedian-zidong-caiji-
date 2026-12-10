@@ -885,7 +885,8 @@ class MainWindow(QMainWindow):
             self.collection_timer.start(minutes * 60_000)
 
     def _scheduled_collection(self):
-        self.start_collection(scheduled=True)
+        if QApplication.activeModalWidget() is None:
+            self.start_collection(scheduled=True)
 
     def start_collection(self, *, scheduled=False):
         repositories = [repo for repo, enabled in self.source_rows if enabled]
