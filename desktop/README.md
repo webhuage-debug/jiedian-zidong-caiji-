@@ -27,6 +27,10 @@ python desktop/main.py
 
 用户确认开始真连精选后，程序临时启动绑定到回环地址的 Xray 进程，经候选节点请求 `https://www.gstatic.com/generate_204`。HTTPS 返回 204 时记为通过。测试配置走进程标准输入，结束后退出进程。支持 VLESS、VMess、Trojan、无插件的 Shadowsocks 和 SOCKS，另有部分传输和配置的限制。导出文件含节点凭据。
 
+Cloudflare 优选使用官方代理网段的本地快照，支持手动导入网段和分线路候选。本机测速对每个候选尝试三次 TCP 连接，记录失败比例和成功连接耗时的中位数。前五个候选使用保留域名校验的 HTTPS 请求从 `speed.cloudflare.com` 各下载 1 MB 样本，通过 CF-Ray 记录本轮处理请求的机房。每轮最多测试 48 个 IP。
+
+节点对照复测只使用 Cloudflare 代理网段内的入口。原节点和优化副本交替测试三次，保留域名、TLS 和原有传输配置。优化版至少通过两次，且通过次数增加，或通过次数相同且耗时中位数至少下降 15 ms 和 10%，才提供优化副本导出。结果保存在本机。
+
 ## 构建
 
 GitHub Actions 的 **NodeRoute Desktop** 为 Windows x64、macOS Apple Silicon、macOS Intel 和 Linux x64 生成构建产物。每个作业运行测试并启动一次打包后的程序。

@@ -44,3 +44,22 @@ class EntryTestWorker(NodeTestWorker):
 class ProtocolTestWorker(NodeTestWorker):
     def __init__(self, store, candidates, core, parent=None):
         super().__init__(ProtocolTest(store, candidates, core), parent)
+
+
+class CloudflareWorker(QThread):
+    progress = Signal(str, int, int)
+    outcome = Signal(str)
+
+    def __init__(self, task, parent):
+        super().__init__(parent)
+        self.task = task
+
+    def cancel(self):
+        self.task.cancel()
+
+    def run(self):
+        try:
+            state = self.task.run(self.progress.emit)
+        except (OSError, ValueError):
+            state = "失败"
+        self.outcome.emit(state)
