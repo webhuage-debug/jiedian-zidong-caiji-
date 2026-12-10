@@ -2,10 +2,14 @@ import base64
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from urllib.error import URLError
+from unittest.mock import MagicMock, patch
 
-from desktop.node_route.collection import Collection, normalize_repository, parse_nodes
+from desktop.node_route.collection import Collection, normalize_repository, normalize_source, parse_nodes
+from desktop.node_route.entry_test import ProbeResult
 from desktop.node_route.storage import Store
+from desktop.node_route.subscriptions import fetch_subscription
 
 
 URI = "vless://7a1c3972-609c-4e05-9fe3-ab67e7aa0001@example.invalid:443?security=tls"
@@ -76,3 +80,46 @@ proxies:
             outcome = task.run(lambda *_: None, lambda _: None)
             self.assertEqual(outcome, ("已停止", 0, 0, 0))
             self.assertEqual(store.node_count(), 0)
+
+    def test_subscription_dedupes_across_sources_and_hides_secret(self):
+        key, url = normalize_source("https://subscribe.example.invalid/path?token=secret")
+        with TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "nodes.db")
+            self.assertTrue(store.add_source("owner/repo"))
+            self.assertTrue(store.add_subscription(url))
+            logs = []
+            task = Collection(store, ("owner/repo", key), client=FixtureSource(),
+                              subscription_fetch=lambda *_: URI)
+            self.assertEqual(task.run(lambda *_: None, logs.append), ("已完成", 1, 2, 0))
+            fingerprint, = task.seen
+            store.record_entry_checks([fingerprint], ProbeResult("reachable", 12))
+            store.record_verification(fingerprint, ProbeResult("passed", 35, "8.8.8.8", "US"))
+            self.assertEqual(store.source_counts(), {"owner/repo": (1, 1, 1), key: (1, 1, 1)})
+            self.assertEqual(store.source_results()[key][1:], ("已读取", 1))
+            self.assertEqual(len(store.node_source_labels([fingerprint])[fingerprint]), 2)
+            self.assertNotIn("secret", str(logs) + str(store.source_labels()))
+            self.assertEqual(store.node_exit(fingerprint)[:2], ("8.8.8.8", "US"))
+            store.set_favorites([fingerprint], True)
+            self.assertIn(fingerprint, store.favorites())
+            store.remove_source(key)
+            self.assertIsNone(store.subscription_url(key))
+            self.assertNotIn(key, store.source_results())
+            self.assertEqual(store.verified_links([fingerprint]), [URI + "#nameA"])
+            store.remove_nodes([fingerprint])
+            self.assertEqual(store.node_count(), 0)
+            self.assertFalse(store.favorites())
+
+    def test_subscription_redirect_to_private_address_is_blocked(self):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.status = 302
+        response.getheader.return_value = "https://target.example.invalid/text"
+        with (patch("desktop.node_route.subscriptions.socket.getaddrinfo", side_effect=[
+                  [(0, 0, 0, "", ("8.8.8.8", 443))], [(0, 0, 0, "", ("127.0.0.1", 443))],
+              ]),
+              patch("desktop.node_route.subscriptions.subscription_proxy", return_value=None),
+              patch("desktop.node_route.subscriptions.PinnedConnection") as connection):
+            connection.return_value.getresponse.return_value = response
+            with self.assertRaises(ValueError):
+                fetch_subscription("https://source.example.invalid/", Event())
+            connection.assert_called_once()

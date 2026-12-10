@@ -6,7 +6,7 @@ from typing import Dict
 
 from .identity import decode_uri_b64 as decode_b64
 
-SUPPORTED = {"vless", "vmess", "trojan", "ss", "socks", "socks5"}
+SUPPORTED = {"vless", "vmess", "trojan", "ss", "socks", "socks5", "hysteria2", "hy2"}
 
 
 class UnsupportedNode(ValueError):
@@ -128,9 +128,30 @@ def outbound_for(node: str) -> dict:
         return parse_vmess(node)
     if scheme == "ss":
         return parse_ss(node)
+    if scheme in {"hy2", "hysteria2"}:
+        return parse_hysteria2(node)
     return parse_standard(node, scheme)
+
+
+def parse_hysteria2(node):
+    url = urllib.parse.urlsplit(node)
+    query = urllib.parse.parse_qs(url.query)
+    if first(query, "obfs") or first(query, "mport") or first(query, "pinSHA256"):
+        raise UnsupportedNode()
+    if not url.hostname or not url.username:
+        raise ValueError("missing host or authentication")
+    password = urllib.parse.unquote(url.netloc.rsplit("@", 1)[0])
+    tls = {"serverName": first(query, "sni", url.hostname), "alpn": ["h3"]}
+    return {
+        "protocol": "hysteria",
+        "settings": {"version": 2, "address": url.hostname, "port": url.port or 443},
+        "streamSettings": {
+            "network": "hysteria", "security": "tls", "tlsSettings": tls,
+            "hysteriaSettings": {"version": 2, "auth": password},
+        },
+    }
 
 
 def server_for(outbound):
     settings = outbound["settings"]
-    return settings.get("vnext", settings.get("servers"))[0]
+    return settings if outbound["protocol"] == "hysteria" else settings.get("vnext", settings.get("servers"))[0]

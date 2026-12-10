@@ -1,8 +1,11 @@
+from functools import partial
+
 from PySide6.QtCore import QThread, Signal
 
 from .collection import Collection
 from .entry_test import EntryTest
-from .verify import ProtocolTest
+from .verify import ProtocolTest, verify_node
+from .updates import latest_release
 
 
 class CollectionWorker(QThread):
@@ -42,8 +45,9 @@ class EntryTestWorker(NodeTestWorker):
 
 
 class ProtocolTestWorker(NodeTestWorker):
-    def __init__(self, store, candidates, core, parent=None):
-        super().__init__(ProtocolTest(store, candidates, core), parent)
+    def __init__(self, store, candidates, core, parent=None, *, check_exit=False):
+        probe = partial(verify_node, check_exit=True) if check_exit else verify_node
+        super().__init__(ProtocolTest(store, candidates, core, probe), parent)
 
 
 class CloudflareWorker(QThread):
@@ -63,3 +67,14 @@ class CloudflareWorker(QThread):
         except (OSError, ValueError):
             state = "失败"
         self.outcome.emit(state)
+
+
+class UpdateWorker(QThread):
+    outcome = Signal(str)
+
+    def run(self):
+        try:
+            version = latest_release()
+        except (OSError, ValueError, TypeError, AttributeError):
+            version = ""
+        self.outcome.emit(version)

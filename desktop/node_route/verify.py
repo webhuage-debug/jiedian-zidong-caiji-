@@ -1,7 +1,9 @@
 import base64
 import http.client
+import ipaddress
 import json
 import os
+import re
 import secrets
 import socket
 import ssl
@@ -19,6 +21,8 @@ from .xray_config import UnsupportedNode, outbound_for, server_for
 
 PROBE_HOST = "www.gstatic.com"
 PROBE_PATH = "/generate_204"
+TRACE_HOST = "www.cloudflare.com"
+TRACE_PATH = "/cdn-cgi/trace"
 RUNTIME_FAILURES = {"core_error", "tls_init"}
 VERIFY_LABELS = {
     "passed": "真连通过",
@@ -43,7 +47,8 @@ def bundled_core():
 def pin_public_server(outbound):
     server = server_for(outbound)
     host = server["address"]
-    addresses = socket.getaddrinfo(host, server["port"], type=socket.SOCK_STREAM)
+    kind = socket.SOCK_DGRAM if outbound["protocol"] == "hysteria" else socket.SOCK_STREAM
+    addresses = socket.getaddrinfo(host, server["port"], type=kind)
     choices = [item[4][0] for item in addresses if public_address(item[4][0])]
     if not choices:
         return False
@@ -65,7 +70,10 @@ def localhost_port():
         return sock.getsockname()[1]
 
 
-def probe_config(outbound, port, password):
+def probe_config(outbound, port, password, check_exit=False):
+    hosts = [f"full:{PROBE_HOST}"]
+    if check_exit:
+        hosts.append(f"full:{TRACE_HOST}")
     return {
         "log": {"loglevel": "none"},
         "inbounds": [{
@@ -74,12 +82,37 @@ def probe_config(outbound, port, password):
         }],
         "outbounds": [{"protocol": "blackhole", "tag": "block"}, {**outbound, "tag": "node"}],
         "routing": {"rules": [{
-            "type": "field", "domain": [f"full:{PROBE_HOST}"], "port": "443", "outboundTag": "node",
+            "type": "field", "domain": hosts, "port": "443", "outboundTag": "node",
         }]},
     }
 
 
-def verify_node(core, uri, cancelled):
+def parse_exit_trace(text):
+    fields = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+    try:
+        address = ipaddress.ip_address(fields.get("ip", ""))
+        if not public_address(str(address)):
+            return "", ""
+    except ValueError:
+        return "", ""
+    country = fields.get("loc", "")
+    return str(address), country if re.fullmatch("[A-Z]{2}", country) and country != "XX" else ""
+
+
+def read_exit(port, auth, context):
+    connection = http.client.HTTPSConnection("127.0.0.1", port, timeout=4, context=context)
+    connection.set_tunnel(TRACE_HOST, 443, headers={"Proxy-Authorization": f"Basic {auth}"})
+    try:
+        connection.request("GET", TRACE_PATH)
+        with connection.getresponse() as response:
+            return parse_exit_trace(response.read(2048).decode("ascii", errors="replace")) if response.status == 200 else ("", "")
+    except (OSError, http.client.HTTPException):
+        return "", ""
+    finally:
+        connection.close()
+
+
+def verify_node(core, uri, cancelled, *, check_exit=False):
     if cancelled.is_set():
         return None
     try:
@@ -100,7 +133,7 @@ def verify_node(core, uri, cancelled):
 
     port = localhost_port()
     password = secrets.token_hex(24)
-    config = json.dumps(probe_config(outbound, port, password)).encode()
+    config = json.dumps(probe_config(outbound, port, password, check_exit)).encode()
     try:
         with subprocess.Popen(
             [str(core), "run", "-c", "stdin:"], stdin=subprocess.PIPE,
@@ -132,7 +165,9 @@ def verify_node(core, uri, cancelled):
                     connection.request("GET", PROBE_PATH)
                     with connection.getresponse() as response:
                         if response.status == 204:
-                            return ProbeResult("passed", max(1, round((monotonic() - start) * 1000)))
+                            latency = max(1, round((monotonic() - start) * 1000))
+                            address, country = read_exit(port, auth, tls_context) if check_exit and not cancelled.is_set() else ("", "")
+                            return ProbeResult("passed", latency, address, country)
                     return ProbeResult("failed")
                 except TimeoutError:
                     return ProbeResult("timeout")

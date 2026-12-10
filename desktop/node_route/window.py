@@ -4,8 +4,8 @@ import json
 from dataclasses import asdict
 from datetime import datetime
 
-from PySide6.QtCore import QIODevice, QSaveFile, QSize, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtCore import QIODevice, QSaveFile, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -32,16 +32,17 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__
-from .collection import normalize_repository
+from .collection import MAX_FILE_BYTES, normalize_source, parse_nodes
 from .cf_ip import (
     BoardResult, CfComparison, CfIpTest, DEFAULT_ADDRESSES, IpResult,
     MAX_CANDIDATES, SAMPLES, SPEED_HOST, compare_verdict, parse_board, parse_candidates, sort_candidates,
 )
-from .demo import FORMATS
 from .dialogs import VerifiedExportDialog, label
-from .entry_test import STATUS_LABELS, proxy_sources
-from .tasks import CloudflareWorker, CollectionWorker, EntryTestWorker, ProtocolTestWorker
-from .verify import PROBE_HOST, VERIFY_LABELS, bundled_core
+from .entry_test import STATUS_LABELS, proxy_sources, verification_ready
+from .tasks import CloudflareWorker, CollectionWorker, EntryTestWorker, ProtocolTestWorker, UpdateWorker
+from .updates import RELEASES_PAGE, version_tuple
+from .verified_export import VERIFIED_FORMATS
+from .verify import PROBE_HOST, TRACE_HOST, VERIFY_LABELS, bundled_core
 
 
 STYLE = """
@@ -175,10 +176,18 @@ class MainWindow(QMainWindow):
         self.collection = None
         self.entry_worker = None
         self.auto_test_entries = False
+        self.chain_protocol = False
+        self.chain_candidates = []
+        self.chain_proxy_confirmed = False
+        self.pending_protocol = False
         self.entry_log_start = 0
         self.closing_after_task = False
-        self.preferred_format = int(self.store.setting("preferred_format", "0"))
+        self.preferred_format = int(self.store.setting("verified_export_format", "0"))
         self.cf_worker = None
+        self.update_worker = None
+        self.release_tag = ""
+        self.collection_timer = QTimer(self)
+        self.collection_timer.timeout.connect(self._scheduled_collection)
         self.logs = []
         self.history_log_text = None
 
@@ -255,7 +264,7 @@ class MainWindow(QMainWindow):
         self.navigation.button(index).setChecked(True)
 
     def _home(self):
-        layout = self._page(0, "从已启用的公开 GitHub 来源采集节点，并自动检测入口。")
+        layout = self._page(0, "读取已启用的采集源，自动解析、去重和检测。")
         hero, body = panel()
         self.overview = label("", "sectionTitle")
         body.addWidget(self.overview)
@@ -263,21 +272,25 @@ class MainWindow(QMainWindow):
         body.addWidget(self.overview_detail)
         self.home_start = button("开始采集", self.start_collection, True, "homeStart")
         body.addLayout(row(self.home_start, button("管理采集源", lambda: self.navigate(2))))
+        self.home_auto_verify = QCheckBox("采集后自动真连精选")
+        self.home_auto_verify.setToolTip(f"经候选节点访问 {PROBE_HOST}，确认是否可以实际使用。")
+        body.addWidget(self.home_auto_verify)
         layout.addWidget(hero)
         self.metrics, metrics_layout = panel()
-        metrics_layout.addWidget(label("本地节点"))
+        metrics_layout.addWidget(label("真连通过"))
         self.node_total = label("0", "metric")
         metrics_layout.addWidget(self.node_total)
         layout.addWidget(self.metrics)
         self.home_nodes = table(("节点", "协议", "状态"), "homeNodes")
         layout.addWidget(self.home_nodes, 1)
         self.home_result_actions = QWidget()
-        self.home_result_actions.setLayout(row(button("查看全部", lambda: self.navigate(3))))
+        self.home_result_actions.setLayout(row(button("查看真连通过", self._view_verified),
+                                               button("查看全部", lambda: self.navigate(3))))
         layout.addWidget(self.home_result_actions)
         layout.addStretch()
 
     def _collection(self):
-        layout = self._page(1, "读取公开 GitHub 文件，解析、去重并保存到本机。完成后检测节点入口。")
+        layout = self._page(1, "读取公开 GitHub 仓库或 HTTPS 订阅。采集后自动检测节点入口。")
         frame, body = panel()
         self.phase = label("等待开始", "sectionTitle")
         self.counts = label("开始采集后会显示进度。")
@@ -296,14 +309,16 @@ class MainWindow(QMainWindow):
         layout.addStretch()
 
     def _sources(self):
-        layout = self._page(2, "内置推荐来源可直接使用，也可以添加公开 GitHub 仓库。")
-        self.source_table = table(("公开 GitHub 仓库", "状态"), "sourceTable")
+        layout = self._page(2, "添加公开 GitHub 仓库、HTTPS 订阅，或粘贴发布者分享的节点。")
+        self.source_table = table(("采集源", "状态", "独立节点", "入口可达", "真连通过", "最近读取"), "sourceTable")
         self.source_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.source_table.itemSelectionChanged.connect(self._update_source_actions)
-        self.source_add = button("添加 GitHub 来源", self._add_source, True, "sourceAdd")
+        self.source_add = button("添加采集源", self._add_source, True, "sourceAdd")
+        self.source_edit = button("编辑", lambda: self._add_source(edit=True))
+        self.source_import = button("粘贴导入", self._import_nodes)
         self.source_toggle = button("启用 / 停用", self._toggle_source, name="sourceToggle")
         self.source_remove = button("删除来源", self._remove_source, name="sourceRemove")
-        layout.addLayout(row(self.source_add, self.source_toggle, self.source_remove))
+        layout.addLayout(row(self.source_add, self.source_edit, self.source_import, self.source_toggle, self.source_remove))
         layout.addWidget(self.source_table, 1)
 
     def _nodes(self):
@@ -324,7 +339,7 @@ class MainWindow(QMainWindow):
         self.stop_entry = button("停止检测", self._stop_entry_test)
         self.stop_entry.setEnabled(False)
         self.node_table.itemChanged.connect(self._node_check_changed)
-        self.verify_nodes = button("真连精选", self._start_protocol_test, True)
+        self.verify_nodes = button("真连精选", lambda: self._start_protocol_test(), True)
         self.export_verified = button("导出勾选", self._export_verified)
         self.export_verified.setToolTip("勾选真连通过的节点即可导出。")
         layout.addLayout(row(self.test_pending, self.test_selected, self.stop_entry, self.verify_nodes, self.export_verified))
@@ -333,7 +348,14 @@ class MainWindow(QMainWindow):
         self.verified_only = QCheckBox("只看真连通过")
         self.verified_only.toggled.connect(self._refresh_node_table)
         self.verified_only.toggled.connect(self.show_excluded.setDisabled)
-        layout.addLayout(row(self.show_excluded, self.verified_only))
+        self.favorites_only = QCheckBox("只看收藏")
+        self.favorites_only.toggled.connect(self._refresh_node_table)
+        self.favorite_selected = button("收藏选中", self._favorite_nodes)
+        self.remove_selected_nodes = button("删除勾选", self._delete_nodes)
+        self.node_details = button("查看节点详情", self._node_details)
+        self.node_table.itemSelectionChanged.connect(self._update_entry_actions)
+        layout.addLayout(row(self.show_excluded, self.verified_only, self.favorites_only))
+        layout.addLayout(row(self.favorite_selected, self.remove_selected_nodes, self.node_details))
         self.entry_status = label("入口延迟取决于当前网络。TUN 或 VPN 也可能影响结果。")
         layout.addWidget(self.entry_status)
         self.node_empty = label("还没有采集结果。请先开始采集。")
@@ -404,7 +426,8 @@ class MainWindow(QMainWindow):
         self.history_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.history_table.itemSelectionChanged.connect(self._update_history_actions)
         self.history_log = button("查看这次的日志", self._open_history, name="historyLog")
-        layout.addLayout(row(self.history_log))
+        self.clear_history_button = button("清除任务历史", self._clear_history)
+        layout.addLayout(row(self.history_log, self.clear_history_button))
         layout.addWidget(self.history_table, 1)
 
     def _settings(self):
@@ -417,10 +440,38 @@ class MainWindow(QMainWindow):
         content.addWidget(label("默认导出格式", "sectionTitle"))
         options = QComboBox()
         options.setObjectName("preferredFormat")
-        options.addItems([name for name, _, _ in FORMATS])
+        options.addItems([name for name, _ in VERIFIED_FORMATS])
         options.setCurrentIndex(self.preferred_format)
         options.currentIndexChanged.connect(self._save_format)
         content.addWidget(options)
+        self.auto_verify = QCheckBox("采集完成后继续真连精选")
+        self.auto_verify.setChecked(self.store.setting("auto_verify_after_collection", "0") == "1")
+        self.auto_verify.toggled.connect(lambda value: self.store.set_setting("auto_verify_after_collection", "1" if value else "0"))
+        self.home_auto_verify.setChecked(self.auto_verify.isChecked())
+        self.home_auto_verify.toggled.connect(self.auto_verify.setChecked)
+        self.auto_verify.toggled.connect(self.home_auto_verify.setChecked)
+        content.addWidget(self.auto_verify)
+        content.addWidget(label(f"开启后，本轮入口通过的节点会尝试访问 {PROBE_HOST}。检测到代理时仍会先询问。"))
+        self.check_exit = QCheckBox("真连通过后识别出口 IP 和国家或地区")
+        self.check_exit.setChecked(self.store.setting("check_node_exit", "0") == "1")
+        self.check_exit.toggled.connect(lambda value: self.store.set_setting("check_node_exit", "1" if value else "0"))
+        content.addWidget(self.check_exit)
+        content.addWidget(label(f"开启后，经通过的节点请求 {TRACE_HOST} 识别出口。结果保存在本机。"))
+        content.addWidget(label("定时采集", "sectionTitle"))
+        intervals = QComboBox()
+        intervals.setObjectName("collectionInterval")
+        for minutes, text in ((0, "关闭"), (30, "每 30 分钟"), (60, "每小时"), (180, "每 3 小时")):
+            intervals.addItem(text, minutes)
+        current = self.store.setting("collection_interval", "0")
+        for index in range(intervals.count()):
+            if str(intervals.itemData(index)) == current:
+                intervals.setCurrentIndex(index)
+                break
+        intervals.currentIndexChanged.connect(lambda index: self._set_collection_interval(intervals.itemData(index)))
+        if minutes := intervals.currentData():
+            self.collection_timer.start(minutes * 60_000)
+        content.addWidget(intervals)
+        content.addWidget(label("软件打开时定时读取已启用的来源。已有任务运行时跳过本轮。"))
         layout.addWidget(card)
         layout.addStretch()
 
@@ -429,10 +480,15 @@ class MainWindow(QMainWindow):
         card, content = panel()
         content.addWidget(label("免费开源的本地节点采集与优选工具", "sectionTitle"))
         content.addWidget(label(
-            "已接入公开 GitHub 采集、解析、去重、本地入库和 TCP 入口检测。"
+            "支持 GitHub 仓库、订阅及粘贴导入，本地解析和去重。"
             "支持节点真连、导出以及 Cloudflare 本机优选和对照复测。"
         ))
         content.addWidget(label("Python · PySide6 / Qt Widgets · SQLite"))
+        self.update_status = label("手动从 GitHub 查询正式发布版本。")
+        content.addWidget(self.update_status)
+        self.check_updates_button = button("检查更新", self._check_updates, True)
+        self.release_button = button("打开 GitHub Releases", self._open_releases)
+        content.addLayout(row(self.check_updates_button, self.release_button))
         layout.addWidget(card)
         layout.addStretch()
 
@@ -510,33 +566,88 @@ class MainWindow(QMainWindow):
 
     def _refresh_sources(self):
         self.source_rows = self.store.sources()
+        self.source_names = self.store.source_labels()
+        counts = self.store.source_counts()
+        results = self.store.source_results()
         fill_table(self.source_table, [
-            (repo, "已启用" if enabled else "已停用") for repo, enabled in self.source_rows
+            (self.source_names.get(repo, repo), "已启用" if enabled else "已停用",
+             *counts.get(repo, (0, 0, 0)), results.get(repo, ("", "未读取", 0))[1])
+            for repo, enabled in self.source_rows
         ])
+        for index, (repo, _) in enumerate(self.source_rows):
+            if repo in results:
+                read_at, state, count = results[repo]
+                self.source_table.item(index, 5).setToolTip(f"{read_at} · {state} · {count} 条候选")
         self._update_start_buttons()
 
     def _update_source_actions(self):
         is_idle = not self._task_running()
         selected = bool(self.source_table.selectionModel().selectedRows())
         self.source_add.setEnabled(is_idle)
+        self.source_edit.setEnabled(selected and is_idle)
+        self.source_import.setEnabled(is_idle)
         self.source_toggle.setEnabled(selected and is_idle)
         self.source_remove.setEnabled(selected and is_idle)
 
-    def _add_source(self):
+    def _add_source(self, edit=False):
+        index = self.source_table.currentRow()
+        if self._task_running() or (edit and index < 0):
+            return
+        current = self.source_rows[index][0] if edit else None
+        initial = (self.store.subscription_url(current) or current) if current else ""
         text, accepted = QInputDialog.getText(
-            self, "添加 GitHub 来源", "公开仓库 URL 或 owner/repo"
+            self, "编辑采集源" if edit else "添加采集源", "GitHub 公开仓库或 HTTPS 订阅地址", text=initial,
         )
         if not accepted:
             return
         try:
-            repo = normalize_repository(text)
+            repo, url = normalize_source(text)
         except ValueError as error:
             QMessageBox.information(self, "检查来源", str(error))
             return
-        if not self.store.add_source(repo):
-            QMessageBox.information(self, "检查来源", "这个仓库已在采集源列表中。")
+        if edit:
+            changed = self.store.edit_source(current, repo, url)
+        elif url:
+            changed = self.store.add_subscription(url)
+        else:
+            changed = self.store.add_source(repo)
+        if not changed:
+            QMessageBox.information(self, "检查来源", "这个来源已在采集源列表中。")
             return
         self._refresh_sources()
+
+    def _import_nodes(self):
+        if self._task_running():
+            return
+        text, accepted = QInputDialog.getMultiLineText(
+            self, "粘贴导入节点", "粘贴分享文字、节点链接、Base64 列表或 YAML / JSON 配置。"
+        )
+        if not accepted or not text.strip():
+            return
+        if len(text.encode("utf-8")) > MAX_FILE_BYTES:
+            QMessageBox.warning(self, "内容过大", "粘贴内容请控制在 2 MiB 以内。")
+            return
+        try:
+            rows = parse_nodes(text, "pasted.txt")
+        except (ValueError, RecursionError):
+            rows = []
+        if not rows:
+            QMessageBox.information(self, "没有检测到节点", "请检查复制内容。订阅地址可通过「添加采集源」保存。")
+            return
+        unique = {row[0]: row for row in rows}
+        notice = f"识别到 {len(unique)} 条不同配置。导入后保存在本机。"
+        if QMessageBox.question(self, "确认导入", notice) != QMessageBox.StandardButton.Yes:
+            return
+        inserted = self.store.add_nodes("粘贴导入", list(unique.values()))
+        self._start_log()
+        detail = f"识别 {len(unique)} 条，新增 {inserted} 条。"
+        self._append_log(detail)
+        self.store.record_task("粘贴导入", "已完成", detail, "\n".join(self.logs))
+        self._refresh_sources()
+        self._refresh_history()
+        self._refresh_nodes()
+        self.navigate(3)
+        self.status.setText(detail)
 
     def _toggle_source(self):
         if (index := self.source_table.currentRow()) >= 0:
@@ -548,17 +659,48 @@ class MainWindow(QMainWindow):
         if (index := self.source_table.currentRow()) < 0:
             return
         repo, _ = self.source_rows[index]
-        answer = QMessageBox.question(self, "删除采集源", f"删除 {repo}？已采集的节点仍保存在本机。")
+        name = self.source_names.get(repo, repo)
+        answer = QMessageBox.question(self, "删除采集源", f"确认删除来源「{name}」？节点保存在节点管理。")
         if answer == QMessageBox.StandardButton.Yes:
             self.store.remove_source(repo)
             self._refresh_sources()
 
     def _save_format(self, index):
         self.preferred_format = index
-        self.store.set_setting("preferred_format", str(index))
+        self.store.set_setting("verified_export_format", str(index))
+
+    def _check_updates(self):
+        if self._task_running():
+            return
+        self.update_status.setText("正在查询 GitHub 正式发布版本。")
+        self.update_worker = UpdateWorker(self)
+        self.update_worker.outcome.connect(self._update_outcome)
+        self.update_worker.finished.connect(self._update_finished)
+        self._update_start_buttons()
+        self.update_worker.start()
+
+    def _update_outcome(self, tag):
+        self.release_tag = tag
+        if not tag:
+            self.update_status.setText("暂时无法查询更新。可稍后重试或打开 GitHub Releases。")
+        elif version_tuple(tag) > version_tuple(__version__):
+            self.update_status.setText(f"有新的正式版 {tag}，当前版本 {__version__}。")
+        else:
+            self.update_status.setText(f"当前版本 {__version__} · GitHub 最新正式版 {tag}。")
+
+    def _update_finished(self):
+        self.update_worker.deleteLater()
+        self.update_worker = None
+        self._update_start_buttons()
+        if self.closing_after_task:
+            self.close()
+
+    def _open_releases(self):
+        url = f"{RELEASES_PAGE}/tag/{self.release_tag}" if self.release_tag else RELEASES_PAGE
+        QDesktopServices.openUrl(QUrl(url))
 
     def _task_running(self):
-        return self.collection is not None or self.entry_worker is not None or self.cf_worker is not None
+        return any(worker is not None for worker in (self.collection, self.entry_worker, self.cf_worker, self.update_worker))
 
     def _update_start_buttons(self):
         has_sources = any(enabled for _, enabled in self.source_rows)
@@ -568,17 +710,33 @@ class MainWindow(QMainWindow):
         self.collect_start.setEnabled(can_start)
         self.home_start.setToolTip("" if has_sources else "请先在采集源中启用一个来源。")
         self.collect_start.setToolTip(self.home_start.toolTip())
+        self.clear_history_button.setEnabled(is_idle)
+        self.check_updates_button.setEnabled(is_idle)
         self._update_ip_actions()
         self._update_source_actions()
         self._update_entry_actions()
 
-    def start_collection(self):
+    def _set_collection_interval(self, minutes):
+        self.store.set_setting("collection_interval", str(minutes))
+        self.collection_timer.stop()
+        if minutes:
+            self.collection_timer.start(minutes * 60_000)
+
+    def _scheduled_collection(self):
+        self.start_collection(scheduled=True)
+
+    def start_collection(self, *, scheduled=False):
         repositories = [repo for repo, enabled in self.source_rows if enabled]
         if self._task_running() or not repositories:
             return
-        self.navigate(1)
+        if not scheduled:
+            self.navigate(1)
+        self.chain_protocol = self.auto_verify.isChecked()
+        self.chain_candidates = []
+        self.chain_proxy_confirmed = False
         self._start_log()
-        self._append_log(f"开始采集 · {len(repositories)} 个已启用的公开 GitHub 来源。")
+        title = "开始定时采集" if scheduled else "开始采集"
+        self._append_log(f"{title} · {len(repositories)} 个已启用来源。")
         self.progress.setRange(0, len(repositories))
         self.progress.setValue(0)
         worker = CollectionWorker(self.store, repositories, self)
@@ -614,6 +772,11 @@ class MainWindow(QMainWindow):
         self.stop.setEnabled(False)
         self._refresh_nodes()
         self.auto_test_entries = state == "已完成"
+        if self.chain_protocol and self.auto_test_entries:
+            self.chain_candidates = list(self.collection.task.seen)
+        elif not self.auto_test_entries:
+            self.chain_protocol = False
+        self._refresh_sources()
         if state == "已完成" and self.pages.currentIndex() == 1:
             self.navigate(3)
         self._refresh_history()
@@ -654,13 +817,64 @@ class MainWindow(QMainWindow):
             for index in range(self.node_table.rowCount())
         )
         self.export_verified.setEnabled(idle and has_verified_selection)
+        self.favorite_selected.setEnabled(idle and bool(selected))
+        self.remove_selected_nodes.setEnabled(idle and bool(selected))
+        self.node_details.setEnabled(self.node_table.currentRow() >= 0)
+
+    def _view_verified(self):
+        self.verified_only.setChecked(True)
+        self.navigate(3)
+
+    def _favorite_nodes(self):
+        selected = self._checked_fingerprints()
+        if not selected or self._task_running():
+            return
+        add = not set(selected).issubset(self.store.favorites())
+        self.store.set_favorites(selected, add)
+        self._refresh_node_table()
+        self.status.setText(f"已{'收藏' if add else '取消收藏'} {len(selected)} 条节点。")
+
+    def _delete_nodes(self):
+        selected = self._checked_fingerprints()
+        if not selected or self._task_running():
+            return
+        notice = f"删除勾选的 {len(selected)} 条节点及其检测记录和收藏？"
+        if QMessageBox.question(self, "删除本地节点", notice) != QMessageBox.StandardButton.Yes:
+            return
+        self.store.remove_nodes(selected)
+        self.checked_nodes.difference_update(selected)
+        self._refresh_nodes()
+        self._refresh_sources()
+        self.status.setText(f"已删除 {len(selected)} 条本地节点。")
+
+    def _node_details(self):
+        row = self.node_table.currentRow()
+        if row < 0:
+            return
+        fingerprint = self.node_table.item(row, 0).data(Qt.ItemDataRole.UserRole)
+        sources = self.store.node_source_labels([fingerprint])[fingerprint]
+        tested, passed, last_passed = self.store.verification_stats(fingerprint)
+        lines = [self.node_table.item(row, 1).text()]
+        lines.append("来源 " + ("、".join(sources) if sources else "未记录"))
+        lines.append(f"近期 {tested} 次真连，通过 {passed or 0} 次")
+        lines.append("最近通过 " + (last_passed.replace("T", " ") if last_passed else "暂无"))
+        observed = self.store.node_exit(fingerprint)
+        if observed:
+            address, country, timestamp = observed
+            lines.append(f"最近出口 {address} · {country or '地区未知'} · {timestamp.replace('T', ' ')}")
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("节点详情")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText("\n".join(lines))
+        dialog.exec()
 
     def _export_verified(self):
         links = self.store.verified_links(self._checked_fingerprints())
         if not links:
             QMessageBox.information(self, "暂无可导出节点", "请勾选真连通过的节点。")
             return
-        dialog = VerifiedExportDialog(links, self, selected_count=len(self._checked_fingerprints()))
+        dialog = VerifiedExportDialog(links, self, selected_count=len(self._checked_fingerprints()),
+                                      preferred=self.preferred_format)
         dialog.exec()
         dialog.deleteLater()
 
@@ -676,6 +890,7 @@ class MainWindow(QMainWindow):
         if not candidates:
             if automatic:
                 self._append_log("本轮没有待检测的节点。")
+                self._finish_protocol_chain()
             return
 
         sources = proxy_sources()
@@ -683,10 +898,13 @@ class MainWindow(QMainWindow):
             self.entry_status.setText("等待确认代理设置后开始检测。")
             self.status.setText("等待确认是否继续入口检测")
             if not self._confirm_entry_test(sources):
+                self.chain_protocol = False
                 self.entry_status.setText("已暂缓检测。可以稍后从节点管理页重新开始。")
                 self.status.setText("已暂缓入口检测")
                 self._append_log("警告 · 检测到代理配置，用户暂缓入口检测。")
                 return
+            if automatic:
+                self.chain_proxy_confirmed = True
 
         if not automatic:
             self._start_log()
@@ -708,30 +926,52 @@ class MainWindow(QMainWindow):
         self.stop_entry.setEnabled(True)
         worker.start()
 
-    def _start_protocol_test(self):
+    def _finish_protocol_chain(self):
+        candidates = self.chain_candidates
+        enabled = self.chain_protocol
+        self.chain_protocol = False
+        self.pending_protocol = False
+        self.chain_candidates = []
+        if enabled and candidates:
+            self._start_protocol_test(selected=candidates, automatic=True)
+
+    def _start_protocol_test(self, *, selected=None, automatic=False):
         if self._task_running():
             return
-        candidates = self.store.verification_candidates(self._checked_fingerprints() or None)
+        candidates = self.store.verification_candidates(selected if automatic else self._checked_fingerprints() or None)
         if not candidates:
-            QMessageBox.information(self, "没有待精选节点", "请先检测入口，或勾选入口可达的节点重新验证。")
+            if automatic:
+                self._append_log("本轮没有符合条件的候选可做真连。")
+            else:
+                QMessageBox.information(self, "没有待精选节点", "请先检测入口，或勾选入口可达的节点重新验证。")
             return
         core = bundled_core()
         if not core.is_file():
             QMessageBox.warning(self, "缺少检测核心", "请完整解压节点航线发行包后运行。")
             return
         notice = f"将通过 {len(candidates)} 条候选节点访问 {PROBE_HOST}，使用临时本机进程进行验证。"
-        if proxy_sources():
+        check_exit = self.check_exit.isChecked()
+        if check_exit:
+            notice += f"\n通过后将访问 {TRACE_HOST} 识别出口。"
+        sources = proxy_sources()
+        if sources:
             notice += "\n检测到系统代理配置，TUN 或 VPN 可能影响结果。"
-        proceed = QMessageBox.question(
-            self, "开始真连精选", notice,
-            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel,
-        )
-        if proceed != QMessageBox.StandardButton.Ok:
-            return
-        self._start_log()
+        if not automatic or (sources and not self.chain_proxy_confirmed):
+            proceed = QMessageBox.question(
+                self, "开始真连精选", notice,
+                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel,
+            )
+            if proceed != QMessageBox.StandardButton.Ok:
+                return
+        if not automatic:
+            self._start_log()
+        log_start = len(self.logs)
         self._append_log(f"开始真连精选 · {len(candidates)} 条 · {PROBE_HOST}")
         self._protocol_progress(0, len(candidates), 0)
-        worker = ProtocolTestWorker(self.store, candidates, core, self)
+        worker = ProtocolTestWorker(self.store, candidates, core, self, check_exit=True) if check_exit else ProtocolTestWorker(
+            self.store, candidates, core, self
+        )
+        self.protocol_log_start = log_start
         self._start_node_worker(worker, self._protocol_progress, self._protocol_outcome)
 
     def _confirm_entry_test(self, sources):
@@ -777,9 +1017,10 @@ class MainWindow(QMainWindow):
             if result:
                 latency = f" · {result.latency_ms} ms" if result.latency_ms is not None else ""
                 details.append(f"{entry_address(host, port)} · {protocol} · {VERIFY_LABELS[result.status]}{latency}")
-        self.store.record_task("真连精选", state, detail, "\n".join(self.logs + details))
+        self.store.record_task("真连精选", state, detail, "\n".join(self.logs[self.protocol_log_start:] + details))
         self.stop_entry.setEnabled(False)
         self._refresh_nodes()
+        self._refresh_sources()
         self._refresh_history()
 
     def _entry_progress(self, done, total, reachable):
@@ -806,7 +1047,9 @@ class MainWindow(QMainWindow):
         self.store.record_task("本机入口检测", state, detail, "\n".join(history))
         self.stop_entry.setEnabled(False)
         self._refresh_nodes()
+        self._refresh_sources()
         self._refresh_history()
+        self.pending_protocol = self.chain_protocol and state == "已完成"
 
     def _release_entry_test(self):
         self.entry_worker.deleteLater()
@@ -814,6 +1057,10 @@ class MainWindow(QMainWindow):
         self._update_start_buttons()
         if self.closing_after_task:
             self.close()
+        elif self.pending_protocol:
+            self._finish_protocol_chain()
+        elif self.chain_protocol:
+            self.chain_protocol = False
 
     def _refresh_nodes(self):
         total = self.store.node_count()
@@ -822,11 +1069,11 @@ class MainWindow(QMainWindow):
             "查看已保存的节点和入口检测结果。" if total
             else "软件会使用已启用的来源采集、去重并检测节点入口。"
         )
-        self.node_total.setText(str(total))
+        self.node_total.setText(str(self.store.verified_count()))
         self.metrics.setVisible(bool(total))
         self.home_nodes.setVisible(bool(total))
         self.home_result_actions.setVisible(bool(total))
-        recent = map(node_columns, self.store.entry_overview(limit=5, include_excluded=False))
+        recent = map(node_columns, self.store.entry_overview(limit=5, verified_only=True))
         fill_table(self.home_nodes, [(address, protocol, status) for address, protocol, _, _, status in recent])
         self._refresh_node_table()
 
@@ -843,6 +1090,7 @@ class MainWindow(QMainWindow):
         nodes = self.store.entry_overview(
             latency_descending=self.latency_descending, include_excluded=self.show_excluded.isChecked(),
             include_verification=True, verified_only=self.verified_only.isChecked(),
+            favorites_only=self.favorites_only.isChecked(),
         )
         if self.verified_only.isChecked():
             self.node_empty.setText("当前没有真连通过的节点。可关闭筛选，为入口可达的节点执行真连精选。")
@@ -855,14 +1103,21 @@ class MainWindow(QMainWindow):
         try:
             self.node_table.clearSelection()
             rows = []
+            favorite = self.store.favorites()
+            sources = self.store.node_source_labels([node[0] for node in nodes])
             for node in nodes:
                 status, latency = node[-2:]
-                if node[5] != "reachable":
+                if not verification_ready(node[5], node[1]):
                     status, latency = None, None
                 result = VERIFY_LABELS.get(status, "待真连")
                 if latency is not None:
                     result += f" · {latency} ms"
-                rows.append(("", *node_columns(node), result))
+                address, proto, repo, delay, entry = node_columns(node)
+                available = sources[node[0]]
+                source = available[0] if available else repo
+                if len(available) > 1:
+                    source += f" +{len(available)-1}"
+                rows.append(("", "★ " + address if node[0] in favorite else address, proto, source, delay, entry, result))
             fill_table(self.node_table, rows)
             for index, node in enumerate(nodes):
                 fingerprint = node[0]
@@ -871,7 +1126,7 @@ class MainWindow(QMainWindow):
                 item.setData(Qt.ItemDataRole.UserRole, fingerprint)
                 state = Qt.CheckState.Checked if fingerprint in self.checked_nodes else Qt.CheckState.Unchecked
                 item.setCheckState(state)
-                verified = node[5] == "reachable" and node[-2] == "passed"
+                verified = verification_ready(node[5], node[1]) and node[-2] == "passed"
                 self.node_table.item(index, self.VERIFICATION_COLUMN).setData(Qt.ItemDataRole.UserRole, verified)
         finally:
             self.node_table.blockSignals(False)
@@ -1181,7 +1436,7 @@ class MainWindow(QMainWindow):
 
     def _export_cf_variant(self):
         if self.cf_variant:
-            dialog = VerifiedExportDialog([self.cf_variant], self, selected_count=1)
+            dialog = VerifiedExportDialog([self.cf_variant], self, selected_count=1, preferred=self.preferred_format)
             dialog.exec()
             dialog.deleteLater()
 
@@ -1202,6 +1457,17 @@ class MainWindow(QMainWindow):
             self.history_log_text = self.history[index]["log"]
             self._render_logs()
             self.log_toggle.setChecked(True)
+
+    def _clear_history(self):
+        if self._task_running():
+            return
+        notice = "清除本机任务日志和用于统计的逐次真连历史？节点和最新检测结果会保留。"
+        if QMessageBox.question(self, "清除任务历史", notice) != QMessageBox.StandardButton.Yes:
+            return
+        self.store.clear_history()
+        self._start_log()
+        self._refresh_history()
+        self.status.setText("任务历史已清除。")
 
     def closeEvent(self, event):
         if self._task_running():

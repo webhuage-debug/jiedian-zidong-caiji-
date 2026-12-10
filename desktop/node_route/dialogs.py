@@ -26,7 +26,7 @@ def label(text, style="subtle"):
 
 
 class VerifiedExportDialog(QDialog):
-    def __init__(self, uris, parent, *, selected_count):
+    def __init__(self, uris, parent, *, selected_count, preferred=0):
         super().__init__(parent)
         self.setWindowTitle("导出真连通过的节点")
         self.setMinimumWidth(420)
@@ -35,6 +35,7 @@ class VerifiedExportDialog(QDialog):
         layout.addWidget(label(f"已勾选 {selected_count} 条，真连通过 {len(uris)} 条。"))
         self.formats = QComboBox()
         self.formats.addItems([name for name, _ in VERIFIED_FORMATS])
+        self.formats.setCurrentIndex(preferred if 0 <= preferred < len(VERIFIED_FORMATS) else 0)
         layout.addWidget(self.formats)
         self.summary = label("")
         layout.addWidget(self.summary)

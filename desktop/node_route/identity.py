@@ -82,11 +82,13 @@ def uri_metadata(uri: str) -> Dict[str, object]:
             parsed = urllib.parse.urlsplit(text)
             query = urllib.parse.parse_qs(parsed.query)
             meta["server"] = parsed.hostname or ""
-            meta["port"] = str(parsed.port or "")
+            meta["port"] = str(parsed.port or (443 if protocol in {"hy2", "hysteria2"} else ""))
             meta["network"] = (query.get("type") or query.get("net") or [""])[0]
             security = (query.get("security") or [""])[0]
             meta["tls"] = security in ("tls", "reality") or str((query.get("tls") or [""])[0]).lower() in ("1", "true")
             meta["credential"] = urllib.parse.unquote(parsed.username or "")
+            if protocol in {"hy2", "hysteria2"} and parsed.password is not None:
+                meta["credential"] += ":" + urllib.parse.unquote(parsed.password)
             meta["uuid_present"] = bool(meta["credential"])
             meta["host"] = (query.get("host") or [""])[0]
             meta["sni"] = (query.get("sni") or query.get("peer") or [""])[0]

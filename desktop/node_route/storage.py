@@ -2,7 +2,12 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime
 
-from .entry_test import EXCLUDED_STATUSES
+from .entry_test import EXCLUDED_STATUSES, UDP_VERIFY_PROTOCOLS
+from .subscriptions import subscription_key, subscription_label
+
+
+UDP_PROTOCOL_SQL = ", ".join(repr(protocol) for protocol in UDP_VERIFY_PROTOCOLS)
+VERIFICATION_READY = f"(c.status = 'reachable' OR (c.status = 'protocol_only' AND n.protocol IN ({UDP_PROTOCOL_SQL})))"
 
 
 class Store:
@@ -49,8 +54,48 @@ class Store:
                     latency_ms INTEGER,
                     checked_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS subscription_urls (
+                    source TEXT PRIMARY KEY,
+                    url TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS node_sources (
+                    fingerprint TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    PRIMARY KEY(fingerprint, source)
+                );
+                CREATE INDEX IF NOT EXISTS node_sources_source ON node_sources(source, fingerprint);
+                CREATE TABLE IF NOT EXISTS source_results (
+                    source TEXT PRIMARY KEY,
+                    read_at TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    candidates INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS favorite_nodes (
+                    fingerprint TEXT PRIMARY KEY
+                );
+                CREATE TABLE IF NOT EXISTS verification_history (
+                    id INTEGER PRIMARY KEY,
+                    fingerprint TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    latency_ms INTEGER,
+                    checked_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS verification_history_lookup ON verification_history(fingerprint, id DESC);
+                CREATE TABLE IF NOT EXISTS node_exits (
+                    fingerprint TEXT PRIMARY KEY,
+                    ip TEXT NOT NULL,
+                    country TEXT NOT NULL,
+                    checked_at TEXT NOT NULL
+                );
                 """
             )
+            migrated = db.execute("INSERT OR IGNORE INTO settings VALUES ('source_provenance_v1', '1')")
+            if migrated.rowcount:
+                db.execute("INSERT OR IGNORE INTO node_sources SELECT fingerprint, repository FROM collected_nodes")
+                db.execute("""
+                    INSERT INTO verification_history(fingerprint, status, latency_ms, checked_at)
+                    SELECT fingerprint, status, latency_ms, checked_at FROM protocol_checks
+                """)
             seed = db.execute("INSERT OR IGNORE INTO settings VALUES ('sources_initialized', '1')")
             if seed.rowcount:
                 db.executemany(
@@ -68,6 +113,80 @@ class Store:
                 "INSERT OR IGNORE INTO sources (repository) VALUES (?)", (repository,)
             ).rowcount)
 
+    def add_subscription(self, url):
+        key = subscription_key(url)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("INSERT OR IGNORE INTO subscription_urls VALUES (?, ?)", (key, url))
+            return bool(db.execute("INSERT OR IGNORE INTO sources(repository) VALUES (?)", (key,)).rowcount)
+
+    def subscription_url(self, source):
+        if not source.startswith("url:"):
+            return None
+        with closing(sqlite3.connect(self.path)) as db:
+            row = db.execute("SELECT url FROM subscription_urls WHERE source = ?", (source,)).fetchone()
+            return row[0] if row else None
+
+    def source_labels(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            return {source: subscription_label(url, source) for source, url in db.execute("SELECT source, url FROM subscription_urls")}
+
+    def record_source_result(self, source, status, candidates):
+        timestamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("""
+                INSERT INTO source_results VALUES (?,?,?,?)
+                ON CONFLICT(source) DO UPDATE SET read_at=excluded.read_at,
+                    status=excluded.status, candidates=excluded.candidates
+            """, (source, timestamp, status, candidates))
+
+    def source_results(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            return {source: (read_at, status, count) for source, read_at, status, count in db.execute(
+                "SELECT source,read_at,status,candidates FROM source_results"
+            )}
+
+    def edit_source(self, old, repository, url=None):
+        key = subscription_key(url) if url else repository
+        with closing(sqlite3.connect(self.path)) as db, db:
+            if old.casefold() == key.casefold():
+                return True
+            if db.execute("SELECT 1 FROM sources WHERE repository = ?", (key,)).fetchone():
+                return False
+            if url:
+                db.execute("INSERT OR IGNORE INTO subscription_urls VALUES (?, ?)", (key, url))
+            changed = db.execute("UPDATE sources SET repository = ? WHERE repository = ?", (key, old)).rowcount
+            if changed:
+                db.execute("DELETE FROM subscription_urls WHERE source = ?", (old,))
+                db.execute("DELETE FROM source_results WHERE source = ?", (old,))
+            return bool(changed)
+
+    def source_counts(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            return {
+                source: (total, ready, passed)
+                for source, total, ready, passed in db.execute(f"""
+                    SELECT s.source, COUNT(*),
+                           SUM(CASE WHEN c.status = 'reachable' THEN 1 ELSE 0 END),
+                           SUM(CASE WHEN {VERIFICATION_READY} AND p.status = 'passed' THEN 1 ELSE 0 END)
+                    FROM node_sources AS s
+                    JOIN collected_nodes AS n USING(fingerprint)
+                    LEFT JOIN entry_checks AS c USING(fingerprint)
+                    LEFT JOIN protocol_checks AS p USING(fingerprint)
+                    GROUP BY s.source
+                """)
+            }
+
+    def node_source_labels(self, fingerprints):
+        source_names = self.source_labels()
+        with closing(sqlite3.connect(self.path)) as db:
+            return {
+                fingerprint: [source_names.get(source, "已删除的订阅" if source.startswith("url:") else source)
+                              for (source,) in db.execute(
+                    "SELECT source FROM node_sources WHERE fingerprint = ? ORDER BY rowid", (fingerprint,)
+                )]
+                for fingerprint in fingerprints
+            }
+
     def set_source_enabled(self, repository, enabled):
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("UPDATE sources SET enabled = ? WHERE repository = ?", (int(enabled), repository))
@@ -75,6 +194,8 @@ class Store:
     def remove_source(self, repository):
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DELETE FROM sources WHERE repository = ?", (repository,))
+            db.execute("DELETE FROM subscription_urls WHERE source = ?", (repository,))
+            db.execute("DELETE FROM source_results WHERE source = ?", (repository,))
 
     def add_nodes(self, repository, nodes):
         if not nodes:
@@ -89,7 +210,12 @@ class Store:
                 [(fingerprint, uri, proto, host, port, repository, stamp)
                  for fingerprint, uri, proto, host, port in nodes],
             )
-            return db.total_changes
+            created = db.total_changes
+            db.executemany(
+                "INSERT OR IGNORE INTO node_sources VALUES (?, ?)",
+                [(row[0], repository) for row in nodes],
+            )
+            return created
 
     def nodes(self, limit=1000):
         with closing(sqlite3.connect(self.path)) as db:
@@ -107,7 +233,7 @@ class Store:
 
     def entry_overview(
         self, limit=1000, *, latency_descending=None, include_excluded=True,
-        include_verification=False, verified_only=False,
+        include_verification=False, verified_only=False, favorites_only=False,
     ):
         order = "n.rowid DESC"
         if latency_descending is not None:
@@ -116,11 +242,14 @@ class Store:
         parameters = (limit,)
         filter_clause = ""
         if verified_only:
-            filter_clause = "WHERE c.status = 'reachable' AND p.status = 'passed'"
+            filter_clause = f"WHERE {VERIFICATION_READY} AND p.status = 'passed'"
         elif not include_excluded:
             placeholders = ", ".join("?" for _ in EXCLUDED_STATUSES)
-            filter_clause = f"WHERE c.status IS NULL OR c.status NOT IN ({placeholders})"
+            filter_clause = f"WHERE (c.status IS NULL OR c.status NOT IN ({placeholders}))"
             parameters = (*EXCLUDED_STATUSES, limit)
+        if favorites_only:
+            clause = "EXISTS (SELECT 1 FROM favorite_nodes AS f WHERE f.fingerprint = n.fingerprint)"
+            filter_clause = f"{filter_clause} AND {clause}" if filter_clause else f"WHERE {clause}"
         verification = ", p.status, p.latency_ms" if include_verification else ""
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute(
@@ -165,12 +294,58 @@ class Store:
                 """
             ).fetchone()[0]
 
+    def verified_count(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute(f"""
+                SELECT COUNT(*) FROM protocol_checks AS p JOIN entry_checks AS c USING(fingerprint)
+                JOIN collected_nodes AS n USING(fingerprint)
+                WHERE p.status='passed' AND {VERIFICATION_READY}
+            """).fetchone()[0]
+
+    def favorites(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            return {row[0] for row in db.execute("SELECT fingerprint FROM favorite_nodes")}
+
+    def set_favorites(self, fingerprints, value):
+        sql = (
+            "INSERT OR IGNORE INTO favorite_nodes(fingerprint) SELECT fingerprint FROM collected_nodes WHERE fingerprint = ?"
+            if value else "DELETE FROM favorite_nodes WHERE fingerprint = ?"
+        )
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.executemany(sql, [(fingerprint,) for fingerprint in fingerprints])
+
+    def remove_nodes(self, fingerprints):
+        inputs = [(fingerprint,) for fingerprint in fingerprints]
+        with closing(sqlite3.connect(self.path)) as db, db:
+            for table in ("entry_checks", "protocol_checks", "verification_history", "node_exits",
+                          "favorite_nodes", "node_sources", "collected_nodes"):
+                db.executemany(f"DELETE FROM {table} WHERE fingerprint = ?", inputs)
+
+    def clear_history(self):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM tasks")
+            db.execute("DELETE FROM verification_history")
+
+    def verification_stats(self, fingerprint):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute("""
+                SELECT COUNT(*), SUM(status='passed'), MAX(CASE WHEN status='passed' THEN checked_at END)
+                FROM (
+                    SELECT status, checked_at FROM verification_history
+                    WHERE fingerprint = ? ORDER BY id DESC LIMIT 10
+                )
+            """, (fingerprint,)).fetchone()
+
+    def node_exit(self, fingerprint):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute("SELECT ip,country,checked_at FROM node_exits WHERE fingerprint = ?", (fingerprint,)).fetchone()
+
     def verification_candidates(self, selected=None):
-        query = """
+        query = f"""
             SELECT n.fingerprint, n.uri, n.protocol, n.host, n.port
             FROM collected_nodes AS n
             JOIN entry_checks AS c ON c.fingerprint = n.fingerprint
-            WHERE c.status = 'reachable'
+            WHERE {VERIFICATION_READY}
         """
         with closing(sqlite3.connect(self.path)) as db:
             if selected is None:
@@ -189,11 +364,12 @@ class Store:
                 uri
                 for fingerprint in selected
                 for (uri,) in db.execute(
-                    """
+                    f"""
                     SELECT n.uri FROM collected_nodes AS n
                     JOIN entry_checks AS c ON n.fingerprint = c.fingerprint
                     JOIN protocol_checks AS p ON n.fingerprint = p.fingerprint
-                    WHERE n.fingerprint = ? AND c.status = 'reachable' AND p.status = 'passed'
+                    WHERE n.fingerprint = ? AND p.status = 'passed'
+                      AND {VERIFICATION_READY}
                     """,
                     (fingerprint,),
                 )
@@ -202,6 +378,19 @@ class Store:
     def record_verification(self, fingerprint, result):
         timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
         with closing(sqlite3.connect(self.path)) as db, db:
+            if result.exit_ip:
+                db.execute("""
+                    INSERT INTO node_exits VALUES (?,?,?,?) ON CONFLICT(fingerprint)
+                    DO UPDATE SET ip=excluded.ip, country=excluded.country, checked_at=excluded.checked_at
+                """, (fingerprint, result.exit_ip, result.exit_country, timestamp))
+            db.execute(
+                "INSERT INTO verification_history(fingerprint,status,latency_ms,checked_at) VALUES (?,?,?,?)",
+                (fingerprint, result.status, result.latency_ms, timestamp),
+            )
+            db.execute("""
+                DELETE FROM verification_history WHERE fingerprint = ? AND id NOT IN
+                    (SELECT id FROM verification_history WHERE fingerprint = ? ORDER BY id DESC LIMIT 30)
+            """, (fingerprint, fingerprint))
             db.execute(
                 """
                 INSERT INTO protocol_checks (fingerprint, status, latency_ms, checked_at)

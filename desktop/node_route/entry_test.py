@@ -22,6 +22,7 @@ STATUS_LABELS = {
 RETRYABLE_STATUSES = ("timeout", "unreachable", "dns_failed")
 EXCLUDED_STATUSES = (*RETRYABLE_STATUSES, "non_public")
 TCP_PROTOCOLS = {"vmess", "vless", "trojan", "ss", "ssr", "socks", "socks5", "naive+https"}
+UDP_VERIFY_PROTOCOLS = ("hysteria2", "hy2")
 UDP_TRANSPORTS = {"udp", "kcp", "mkcp", "quic", "h3", "udp2raw"}
 PROXY_KEYS = {"http", "https", "all", "socks", "socks5"}
 MAX_CONCURRENT = 8
@@ -63,6 +64,8 @@ def proxy_sources():
 class ProbeResult:
     status: str
     latency_ms: int | None = None
+    exit_ip: str = ""
+    exit_country: str = ""
 
 
 def public_address(value):
@@ -70,6 +73,10 @@ def public_address(value):
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
         address = address.ipv4_mapped
     return address.is_global and not (address.is_multicast or address.is_reserved)
+
+
+def verification_ready(status, protocol):
+    return status == "reachable" or (status == "protocol_only" and protocol in UDP_VERIFY_PROTOCOLS)
 
 
 def probe_tcp(host, port, cancelled, timeout=2.5):

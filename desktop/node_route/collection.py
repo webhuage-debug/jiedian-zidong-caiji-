@@ -1,3 +1,4 @@
+import http.client
 import json
 import re
 from contextlib import suppress
@@ -8,6 +9,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .identity import node_fingerprint, uri_metadata
 from .parsing import extract_node_links, path_priority, should_download, should_parse_file_content
+from .subscriptions import fetch_subscription, normalize_subscription, subscription_key, subscription_label
 
 
 DEFAULT_SOURCES = ("free-nodes/v2rayfree", "free-nodes/clashfree")
@@ -29,6 +31,16 @@ def normalize_repository(value):
     if not REPO_PATTERN.fullmatch(value) or value.split("/")[1] in (".", ".."):
         raise ValueError("请输入公开 GitHub 仓库地址或 owner/repo。")
     return value
+
+
+def normalize_source(value):
+    try:
+        return normalize_repository(value), None
+    except ValueError:
+        url = normalize_subscription(value)
+        if urlsplit(url).hostname in {"github.com", "www.github.com", "facebook.com", "www.facebook.com", "m.facebook.com"}:
+            raise ValueError("请填写公开仓库、订阅文件地址，或直接使用「粘贴导入」。")
+        return subscription_key(url), url
 
 
 class GitHubOnlyRedirect(HTTPRedirectHandler):
@@ -111,13 +123,15 @@ def reason(exc):
 
 
 class Collection:
-    NETWORK_ERRORS = (OSError, ValueError, KeyError, TypeError)
+    NETWORK_ERRORS = (OSError, ValueError, KeyError, TypeError, http.client.HTTPException)
     FILE_ERRORS = (*NETWORK_ERRORS, RecursionError)
 
-    def __init__(self, store, repositories, client=None):
+    def __init__(self, store, repositories, client=None, subscription_fetch=fetch_subscription):
         self.store = store
         self.repositories = repositories
         self.client = client if client is not None else GitHubSource()
+        self.subscription_fetch = subscription_fetch
+        self.seen = set()
         self.cancelled = Event()
 
     def cancel(self):
@@ -129,15 +143,39 @@ class Collection:
             for index, repo in enumerate(self.repositories, 1):
                 if self.cancelled.is_set():
                     break
+                url = self.store.subscription_url(repo)
+                if url:
+                    label = subscription_label(url, repo)
+                    on_progress(index - 1, "正在读取订阅", f"{index} / {len(self.repositories)} · {label}")
+                    try:
+                        rows = parse_nodes(self.subscription_fetch(url, self.cancelled), "subscription.txt")
+                    except self.FILE_ERRORS:
+                        failures += 1
+                        self.store.record_source_result(repo, "读取失败", 0)
+                        on_log(f"警告 · {label} · 订阅读取失败，请检查地址和网络。")
+                        continue
+                    if self.cancelled.is_set():
+                        break
+                    found = self.store.add_nodes(repo, rows)
+                    candidates = {row[0] for row in rows}
+                    self.seen.update(candidates)
+                    self.store.record_source_result(repo, "已读取" if candidates else "未发现节点", len(candidates))
+                    inserted += found
+                    duplicates += len(rows) - found
+                    on_log(f"{label} · 读到 {len(rows)} 条配置，新增 {found} 条。")
+                    on_progress(index, "正在采集", f"已处理 {index} / {len(self.repositories)} 个来源。")
+                    continue
                 on_progress(index - 1, "正在采集", f"{index} / {len(self.repositories)} · {repo}")
                 try:
                     commit, paths = self.client.files(repo)
                 except self.NETWORK_ERRORS as exc:
                     failures += 1
+                    self.store.record_source_result(repo, "读取失败", 0)
                     on_log(f"警告 · {repo}：{reason(exc)}。")
                     continue
 
                 processed_files = 0
+                candidates = set()
                 for path in paths:
                     if self.cancelled.is_set():
                         break
@@ -150,11 +188,18 @@ class Collection:
                     if self.cancelled.is_set():
                         break
                     found = self.store.add_nodes(repo, rows)
+                    candidates.update(row[0] for row in rows)
                     processed_files += 1
                     inserted += found
                     duplicates += len(rows) - found
                 if paths and not processed_files and not self.cancelled.is_set():
                     failures += 1
+                if not self.cancelled.is_set():
+                    source_state = "读取失败" if paths and not processed_files else (
+                        "部分文件失败" if processed_files < len(paths) else "已读取" if candidates else "未发现节点"
+                    )
+                    self.store.record_source_result(repo, source_state, len(candidates))
+                self.seen.update(candidates)
                 on_log(f"{repo} · 已读取 {processed_files} / {len(paths)} 个候选文件。")
                 on_progress(index, "正在采集", f"已处理 {index} / {len(self.repositories)} 个来源。")
         except Exception:
