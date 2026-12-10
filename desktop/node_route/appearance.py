@@ -7,16 +7,21 @@ from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QLinearGradient, 
 from PySide6.QtWidgets import QApplication
 
 
+STANDARD_TEXT_SIZE = 16
+LARGE_TEXT_SIZE = 18
+
+
 STYLE = """
-QWidget { color: #19243b; }
+QWidget { color: #17243a; }
 #workspace { background: qlineargradient(x1:0,y1:0,x2:1,y2:0.8,
     stop:0 #dfe8ff, stop:0.58 #e6f1f5, stop:1 #d9efec); }
 QDialog, QMenu { background: #fff; }
 #rail { background: rgba(249,251,255,210); border-right: 1px solid #d9e3f2; }
 #railTitle { font-size: @brand@px; font-weight: 700; }
-#railSubtitle, #subtle { color: #4e5e77; }
+#railSubtitle, #subtle, #pageDescription { color: #34445e; }
+#subtle, #pageDescription { font-weight: 500; }
 #railSubtitle { font-size: @small@px; }
-#rail QPushButton { background: transparent; color: #425472; border-color: transparent;
+#rail QPushButton { background: transparent; color: #354661; border-color: transparent;
     text-align: left; padding: 9px 9px; }
 #rail QPushButton:hover { background: #edf2fc; }
 #rail QPushButton:checked { background: #e1e9ff; color: #284bc1; font-weight: 700; }
@@ -29,11 +34,12 @@ QDialog, QMenu { background: #fff; }
 #panel, #metricCard { background: #fff; border: 1px solid #d9e3f2; border-radius: 13px; }
 #panel QLabel, #metricCard QLabel { background: transparent; }
 #stagePanel { background: #f3f6fc; border: 1px solid #dce5f2; border-radius: 10px; }
-#stagePanel QLabel { background: transparent; color: #536582; padding: 4px 6px; }
+#stagePanel QLabel { background: transparent; color: #374967; font-weight: 500; padding: 4px 6px; }
 #stagePanel QLabel[stage="active"] { color: #284bc1; background: #e4ebff; border-radius: 6px; }
 #stagePanel QLabel[stage="done"] { color: #14664c; }
 #metricValue { font-size: @metric@px; font-weight: 700; }
 #metricValueGood { font-size: @metric@px; font-weight: 700; color: #3054d2; }
+#metricCaption { color: #283954; font-weight: 600; }
 #metricCard QPushButton { text-align: left; border-color: transparent; background: transparent; padding: 0; }
 #metricCard QPushButton:hover { color: #284bc1; }
 #metricCard QPushButton:focus { border-color: #3359df; }
@@ -49,12 +55,12 @@ QPushButton[role="secondary"] { color: #284bc1; }
 QPushButton:disabled, QPushButton[role="primary"]:disabled { background: #eff3fa; color: #66758f; border-color: #e0e7f2; }
 QComboBox QAbstractItemView { background: #fff; selection-background-color: #e3ebff; selection-color: #14284d; }
 QCheckBox { spacing: 7px; }
-QHeaderView::section { background: #edf2fa; color: #445771; border: 0; padding: 7px 9px; font-weight: 600; }
+QHeaderView::section { background: #edf2fa; color: #344764; border: 0; padding: 7px 9px; font-weight: 600; }
 QTableWidget { background: #fff; alternate-background-color: #f7f9fe; border: 1px solid #d7e1f1;
     border-radius: 8px; selection-background-color: #dfe8ff; selection-color: #14284d; }
 QTableWidget::item { padding: 2px 6px; }
 #dock { background: #f9fbff; border-top: 1px solid #d8e2f1; }
-#taskStatus { color: #435678; font-weight: 600; }
+#taskStatus { color: #344764; font-weight: 600; }
 #diagnosis { background: #fff4e5; border: 1px solid #eed9bb; border-radius: 8px; }
 #diagnosis QLabel { color: #794a15; }
 QProgressBar { background: #e5ecf8; border: 0; border-radius: 4px; min-height: 8px; max-height: 8px; }
@@ -75,8 +81,14 @@ def bundled_font_families():
 
 def apply_appearance(size):
     font = QFont()
-    families = bundled_font_families()
-    font.setFamilies(families or ["Noto Sans SC", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", "sans-serif"])
+    families = bundled_font_families() or ["Noto Sans SC", "Noto Sans CJK SC", "sans-serif"]
+    if sys.platform == "win32":
+        installed = QFontDatabase.families()
+        native = [name for name in ("Microsoft YaHei UI", "Microsoft YaHei") if name in installed]
+        families = native + families
+        font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
+        font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.NoSubpixelAntialias)
+    font.setFamilies(families)
     font.setPixelSize(size)
     app = QApplication.instance()
     app.setFont(font)
@@ -84,6 +96,10 @@ def apply_appearance(size):
     for name, offset in (("small", -2), ("brand", 4), ("section", 3), ("heading", 8), ("title", 14), ("metric", 13)):
         stylesheet = stylesheet.replace(f"@{name}@", str(size + offset))
     app.setStyleSheet(stylesheet)
+
+
+def saved_text_size(value):
+    return LARGE_TEXT_SIZE if value in {"17", str(LARGE_TEXT_SIZE)} else STANDARD_TEXT_SIZE
 
 
 NAVIGATION_PATHS = (

@@ -6,7 +6,7 @@ from PySide6.QtCore import QCoreApplication, QLibraryInfo, QStandardPaths, QTime
 from PySide6.QtWidgets import QApplication
 
 from node_route import __version__
-from node_route.appearance import app_icon, apply_appearance, bundled_font_families
+from node_route.appearance import app_icon, apply_appearance, bundled_font_families, saved_text_size
 from node_route.collection import DEFAULT_SOURCES
 from node_route.storage import Store
 from node_route.verify import ProtocolTest, bundled_core
@@ -34,7 +34,7 @@ def main():
             QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation)
         )
     store = Store(data_dir / "node-route.sqlite3", DEFAULT_SOURCES)
-    apply_appearance(17 if store.setting("font_size", "15") == "17" else 15)
+    apply_appearance(saved_text_size(store.setting("font_size", "")))
     if "--verify-smoke-test" in args:
         if "--data-dir" not in args:
             raise SystemExit("--verify-smoke-test requires an isolated --data-dir")

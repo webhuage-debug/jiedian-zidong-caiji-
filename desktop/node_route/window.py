@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__
-from .appearance import app_icon, apply_appearance, navigation_icon
+from .appearance import LARGE_TEXT_SIZE, STANDARD_TEXT_SIZE, app_icon, apply_appearance, navigation_icon, saved_text_size
 from .collection import MAX_FILE_BYTES, parse_nodes
 from .cf_ip import (
     BoardResult, CfComparison, CfIpTest, DEFAULT_ADDRESSES, IpResult,
@@ -83,7 +83,7 @@ def table(headers, name):
     widget.setObjectName(name)
     widget.setHorizontalHeaderLabels(headers)
     widget.verticalHeader().hide()
-    widget.verticalHeader().setDefaultSectionSize(38)
+    widget.verticalHeader().setDefaultSectionSize(widget.fontMetrics().height() + 16)
     widget.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
     widget.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
     widget.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -242,7 +242,7 @@ class MainWindow(QMainWindow):
         for index, (name, scope) in enumerate((("已采集", "all"), ("初筛通过", "entry"), ("可用节点", "passed"))):
             card, content = panel()
             card.setObjectName("metricCard")
-            content.addWidget(label(name))
+            content.addWidget(label(name, "metricCaption"))
             metric = button("—", lambda checked=False, mode=scope: self._show_dashboard_nodes(mode),
                             name="metricValueGood" if index == 2 else "metricValue")
             metric.setAccessibleName(name)
@@ -453,8 +453,8 @@ class MainWindow(QMainWindow):
         sizes = QComboBox()
         sizes.setObjectName("displayFontSize")
         sizes.setAccessibleName("界面字号")
-        sizes.addItems(("标准字号", "大字"))
-        sizes.setCurrentIndex(self.store.setting("font_size", "15") == "17")
+        sizes.addItems((f"标准字号 · {STANDARD_TEXT_SIZE}", f"大字 · {LARGE_TEXT_SIZE}"))
+        sizes.setCurrentIndex(saved_text_size(self.store.setting("font_size", "")) == LARGE_TEXT_SIZE)
         sizes.currentIndexChanged.connect(self._set_font_size)
         view_content.addLayout(row(label("界面字号"), sizes))
         layout.addWidget(view)
@@ -508,12 +508,12 @@ class MainWindow(QMainWindow):
         layout.addStretch()
 
     def _set_font_size(self, index):
-        size = 17 if index else 15
+        size = LARGE_TEXT_SIZE if index else STANDARD_TEXT_SIZE
         self.store.set_setting("font_size", str(size))
         apply_appearance(size)
         self._resize_node_checkbox_column()
         for widget in (self.node_table, self.source_table, self.ip_table, self.history_table):
-            widget.verticalHeader().setDefaultSectionSize(40 if index else 36)
+            widget.verticalHeader().setDefaultSectionSize(widget.fontMetrics().height() + 16)
 
     def _about(self):
         layout = self._page(self.ABOUT, f"节点航线 · {__version__}")
