@@ -1,11 +1,12 @@
 import csv
 import io
 import json
+from collections import Counter
 from dataclasses import asdict
 from datetime import datetime
 
 from PySide6.QtCore import QIODevice, QSaveFile, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -32,73 +33,18 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__
-from .collection import MAX_FILE_BYTES, normalize_source, parse_nodes
+from .appearance import app_icon, apply_appearance, navigation_icon
+from .collection import MAX_FILE_BYTES, parse_nodes
 from .cf_ip import (
     BoardResult, CfComparison, CfIpTest, DEFAULT_ADDRESSES, IpResult,
     MAX_CANDIDATES, SAMPLES, SPEED_HOST, compare_verdict, parse_board, parse_candidates, sort_candidates,
 )
-from .dialogs import VerifiedExportDialog, label
+from .dialogs import SourceDialog, VerifiedExportDialog, label
 from .entry_test import STATUS_LABELS, proxy_sources, verification_ready
 from .tasks import CloudflareWorker, CollectionWorker, EntryTestWorker, ProtocolTestWorker, UpdateWorker
 from .updates import RELEASES_PAGE, version_tuple
 from .verified_export import VERIFIED_FORMATS
 from .verify import PROBE_HOST, TRACE_HOST, VERIFY_LABELS, bundled_core
-
-
-STYLE = """
-QWidget { font-family: "Segoe UI", "Microsoft YaHei UI"; font-size: 13px; color: #192c33; }
-QMainWindow, QStackedWidget, QDialog, QScrollArea { background: #fff; }
-#rail { background: #193038; }
-#railTitle { color: #e9f4f0; font-size: 18px; font-weight: 650; }
-#railSubtitle { color: #adc5c8; font-size: 12px; }
-#rail QPushButton { background: transparent; color: #d3e2e2; border: 0; text-align: left; padding: 8px 10px; }
-#rail QPushButton:hover { background: #29464e; }
-#rail QPushButton:checked { background: #2c4a50; color: #a7ece0; font-weight: 650; }
-#page { background: #fff; }
-#pageTitle { font-size: 29px; font-weight: 650; }
-#dialogTitle { font-size: 19px; font-weight: 650; }
-#sectionTitle { font-size: 15px; font-weight: 650; }
-#subtle { color: #53676e; }
-#metric { font-size: 27px; font-weight: 650; }
-#metricGood { font-size: 27px; font-weight: 650; color: #17684e; }
-#panel { background: #f5f8f8; border: 1px solid #dce5e6; border-radius: 9px; }
-#panel QLabel { background: transparent; }
-QPushButton, QComboBox { background: #fff; border: 1px solid #dce5e6; border-radius: 6px; padding: 6px 11px; }
-QPushButton:hover { background: #f5f8f8; border-color: #b7caca; }
-QPushButton:focus, QComboBox:focus { border: 1px solid #006e63; }
-QPushButton[role="primary"] { background: #006e63; border-color: #006e63; color: #fff; font-weight: 650; }
-QPushButton[role="primary"]:hover { background: #005d53; }
-QPushButton[role="format"] { text-align: left; padding: 9px 12px; }
-QPushButton[role="format"]:checked { background: #e2f2ed; color: #005d53; border-color: #006e63; }
-QPushButton:disabled { background: #eff3f3; color: #728084; border-color: #e2eaea; }
-QHeaderView::section { background: #f3f7f7; color: #52676d; border: 0; padding: 7px 8px; font-weight: 550; }
-QTableWidget { background: #fff; border: 1px solid #dce5e6; gridline-color: #e3ebec; selection-background-color: #e2f2ed; selection-color: #193038; }
-QTableWidget::item { padding: 3px 7px; }
-#dock { background: #f2f5f6; border-top: 1px solid #dce5e6; }
-#taskStatus { color: #285d54; font-weight: 550; }
-#logPane { background: #fff; border: 1px solid #dce5e6; border-radius: 6px; padding: 4px; }
-QProgressBar { background: #dce5e6; border: 0; border-radius: 4px; min-height: 8px; }
-QProgressBar::chunk { border-radius: 4px; background: #006e63; }
-"""
-
-
-def app_icon():
-    pixels = QPixmap(48, 48)
-    pixels.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixels)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor("#006e63"))
-    painter.drawRoundedRect(2, 2, 44, 44, 11, 11)
-    painter.setPen(QPen(QColor("#eaf7f1"), 3))
-    painter.drawLine(14, 30, 24, 16)
-    painter.drawLine(24, 16, 34, 28)
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor("#eaf7f1"))
-    for x, y in ((14, 30), (24, 16), (34, 28)):
-        painter.drawEllipse(x - 3, y - 3, 6, 6)
-    painter.end()
-    return QIcon(pixels)
 
 
 def button(text, slot, primary=False, name=""):
@@ -111,9 +57,9 @@ def button(text, slot, primary=False, name=""):
     return control
 
 
-def row(*widgets):
+def row(*widgets, spacing=8):
     layout = QHBoxLayout()
-    layout.setSpacing(8)
+    layout.setSpacing(spacing)
     for widget in widgets:
         layout.addWidget(widget)
     layout.addStretch()
@@ -124,7 +70,7 @@ def panel():
     frame = QFrame()
     frame.setObjectName("panel")
     layout = QVBoxLayout(frame)
-    layout.setContentsMargins(15, 12, 15, 12)
+    layout.setContentsMargins(16, 14, 16, 14)
     layout.setSpacing(8)
     return frame, layout
 
@@ -141,6 +87,8 @@ def table(headers, name):
     widget.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
     widget.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
     widget.setMinimumHeight(162)
+    widget.setShowGrid(False)
+    widget.setAlternatingRowColors(True)
     return widget
 
 
@@ -163,9 +111,9 @@ def node_columns(node):
 
 
 class MainWindow(QMainWindow):
+    HOME, NODES, SOURCES, CLOUDFLARE, HISTORY, SETTINGS, ABOUT = range(7)
     PAGE_NAMES = (
-        "工作台", "节点采集", "采集源", "节点管理",
-        "Cloudflare 优选 IP", "任务记录", "设置", "关于软件",
+        "仪表盘", "节点管理", "采集源", "优选 IP", "任务记录", "设置", "关于软件",
     )
     ENTRY_LATENCY_COLUMN = 4
     VERIFICATION_COLUMN = 6
@@ -190,27 +138,33 @@ class MainWindow(QMainWindow):
         self.collection_timer.timeout.connect(self._scheduled_collection)
         self.logs = []
         self.history_log_text = None
+        self.dashboard_round = json.loads(self.store.setting("dashboard_round", "{}"))
+        self.dashboard_active = None
+        self.tracking_round = False
+        self.node_scope = None
 
         self.setWindowTitle(f"节点航线 · {__version__}")
-        self.setMinimumSize(QSize(760, 540))
-        self.resize(1024, 689)
+        self.setMinimumSize(QSize(790, 550))
+        self.resize(1100, 740)
 
         shell = QWidget()
         self.setCentralWidget(shell)
         shell_layout = QVBoxLayout(shell)
         shell_layout.setContentsMargins(0, 0, 0, 0)
         shell_layout.setSpacing(0)
-        workspace = QHBoxLayout()
+        work_area = QWidget()
+        work_area.setObjectName("workspace")
+        workspace = QHBoxLayout(work_area)
+        workspace.setContentsMargins(0, 0, 0, 0)
         workspace.setSpacing(0)
-        shell_layout.addLayout(workspace, 1)
+        shell_layout.addWidget(work_area, 1)
         workspace.addWidget(self._rail())
         self.pages = QStackedWidget()
         self.pages.setObjectName("pages")
         workspace.addWidget(self.pages, 1)
         self._home()
-        self._collection()
-        self._sources()
         self._nodes()
+        self._sources()
         self._ip()
         self._history()
         self._settings()
@@ -220,23 +174,26 @@ class MainWindow(QMainWindow):
         self._refresh_nodes()
         self._refresh_history()
         self._update_start_buttons()
-        self.navigate(0)
+        self.navigate(self.HOME)
 
     def _rail(self):
         rail = QFrame()
         rail.setObjectName("rail")
-        rail.setFixedWidth(172)
+        rail.setFixedWidth(162)
         layout = QVBoxLayout(rail)
         layout.setContentsMargins(11, 17, 11, 10)
         layout.setSpacing(4)
-        layout.addWidget(label("节点航线", "railTitle"))
-        layout.addWidget(label(f"本地节点采集  {__version__}", "railSubtitle"))
+        logo = QLabel()
+        logo.setPixmap(app_icon().pixmap(28, 28))
+        layout.addLayout(row(logo, label("节点航线", "railTitle")))
+        layout.addWidget(label(f"本地工具 · {__version__}", "railSubtitle"))
         layout.addSpacing(15)
         self.navigation = QButtonGroup(self)
         for number, name in enumerate(self.PAGE_NAMES):
-            if number == 6:
+            if number == self.SETTINGS:
                 layout.addStretch()
-            item = QPushButton(name)
+            item = QPushButton(navigation_icon(number), name)
+            item.setIconSize(QSize(19, 19))
             item.setCheckable(True)
             self.navigation.addButton(item, number)
             layout.addWidget(item)
@@ -247,11 +204,14 @@ class MainWindow(QMainWindow):
         contents = QWidget()
         contents.setObjectName("page")
         layout = QVBoxLayout(contents)
-        layout.setContentsMargins(23, 19, 23, 19)
+        layout.setContentsMargins(24, 22, 24, 20)
         layout.setSpacing(13)
         layout.addWidget(label(self.PAGE_NAMES[number], "pageTitle"))
-        layout.addWidget(label(subtitle))
+        description = label(subtitle)
+        description.setObjectName("pageDescription")
+        layout.addWidget(description)
         scroll = QScrollArea()
+        scroll.setObjectName("pageScroll")
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -264,69 +224,101 @@ class MainWindow(QMainWindow):
         self.navigation.button(index).setChecked(True)
 
     def _home(self):
-        layout = self._page(0, "读取已启用的采集源，自动解析、去重和检测。")
-        hero, body = panel()
-        self.overview = label("", "sectionTitle")
+        layout = self._page(self.HOME, "采集与检测概况")
+        self.dashboard_caption = layout.itemAt(1).widget()
+        cards = QHBoxLayout()
+        cards.setSpacing(12)
+        self.dashboard_metrics = []
+        for index, (name, scope) in enumerate((("已采集", "all"), ("初筛通过", "entry"), ("可用节点", "passed"))):
+            card, content = panel()
+            card.setObjectName("metricCard")
+            content.addWidget(label(name))
+            metric = button("—", lambda checked=False, mode=scope: self._show_dashboard_nodes(mode),
+                            name="metricValueGood" if index == 2 else "metricValue")
+            metric.setAccessibleName(name)
+            content.addWidget(metric)
+            cards.addWidget(card, 1)
+            self.dashboard_metrics.append(metric)
+        layout.addLayout(cards)
+
+        hero = QFrame()
+        hero.setObjectName("panel")
+        hero_layout = QHBoxLayout(hero)
+        hero_layout.setContentsMargins(19, 17, 19, 17)
+        hero_layout.setSpacing(17)
+        body = QVBoxLayout()
+        body.setSpacing(7)
+        self.phase = label("", "phaseLabel")
+        body.addWidget(self.phase)
+        self.overview = label("采集并检测节点", "heroTitle")
         body.addWidget(self.overview)
-        self.overview_detail = label("")
-        body.addWidget(self.overview_detail)
+        self.counts = label("")
+        body.addWidget(self.counts)
+        self.progress = QProgressBar()
+        self.progress.setTextVisible(False)
+        self.progress.setAccessibleName("当前阶段进度")
+        self.progress.hide()
+        body.addWidget(self.progress)
         self.home_start = button("开始采集", self.start_collection, True, "homeStart")
-        body.addLayout(row(self.home_start, button("管理采集源", lambda: self.navigate(2))))
+        self.home_result = button("查看并导出", self._open_dashboard_result, True, "homeResult")
+        self.stop = button("停止本轮", self._stop_dashboard)
+        self.stop.hide()
+        body.addLayout(row(self.home_result, self.home_start, self.stop))
         self.home_auto_verify = QCheckBox("采集后自动真连精选")
         self.home_auto_verify.setToolTip(f"经候选节点访问 {PROBE_HOST}，确认是否可以实际使用。")
         body.addWidget(self.home_auto_verify)
+        hero_layout.addLayout(body, 1)
+        stage_box, stages = panel()
+        stage_box.setObjectName("stagePanel")
+        self.dashboard_stages = [label(text) for text in ("读取来源", "入口初筛", "真连验证")]
+        for stage in self.dashboard_stages:
+            stages.addWidget(stage)
+        hero_layout.addWidget(stage_box)
         layout.addWidget(hero)
-        self.metrics, metrics_layout = panel()
-        metrics_layout.addWidget(label("真连通过"))
-        self.node_total = label("0", "metric")
-        metrics_layout.addWidget(self.node_total)
-        layout.addWidget(self.metrics)
-        self.home_nodes = table(("节点", "协议", "状态"), "homeNodes")
-        layout.addWidget(self.home_nodes, 1)
-        self.home_result_actions = QWidget()
-        self.home_result_actions.setLayout(row(button("查看真连通过", self._view_verified),
-                                               button("查看全部", lambda: self.navigate(3))))
-        layout.addWidget(self.home_result_actions)
-        layout.addStretch()
-
-    def _collection(self):
-        layout = self._page(1, "读取公开 GitHub 仓库或 HTTPS 订阅。采集后自动检测节点入口。")
-        frame, body = panel()
-        self.phase = label("等待开始", "sectionTitle")
-        self.counts = label("开始采集后会显示进度。")
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 1)
-        self.progress.setTextVisible(False)
-        self.progress.setAccessibleName("采集进度")
-        body.addWidget(self.phase)
-        body.addWidget(self.counts)
-        body.addWidget(self.progress)
-        layout.addWidget(frame)
-        self.collect_start = button("开始采集", self.start_collection, True, "collectStart")
-        self.stop = button("停止任务", self.stop_collection, name="stopTask")
-        self.stop.setEnabled(False)
-        layout.addLayout(row(self.collect_start, self.stop, button("查看结果", lambda: self.navigate(3))))
+        self.diagnosis, guidance = panel()
+        self.diagnosis.setObjectName("diagnosis")
+        self.diagnosis_message = label("")
+        guidance.addWidget(self.diagnosis_message)
+        guidance.addLayout(row(button("查看任务记录", lambda: self.navigate(self.HISTORY))))
+        layout.addWidget(self.diagnosis)
+        details = QHBoxLayout()
+        details.setSpacing(12)
+        source_card, source_body = panel()
+        source_body.addWidget(label("采集源", "sectionTitle"))
+        self.overview_sources = label("")
+        source_body.addWidget(self.overview_sources)
+        source_body.addLayout(row(button("管理采集源", lambda: self.navigate(self.SOURCES))))
+        details.addWidget(source_card, 1)
+        history_card, history_body = panel()
+        history_body.addWidget(label("最近一次任务", "sectionTitle"))
+        self.overview_recent = label("")
+        history_body.addWidget(self.overview_recent)
+        self.overview_history = button("查看记录", lambda: self.navigate(self.HISTORY))
+        history_body.addLayout(row(self.overview_history))
+        details.addWidget(history_card, 1)
+        layout.addLayout(details)
         layout.addStretch()
 
     def _sources(self):
-        layout = self._page(2, "添加公开 GitHub 仓库、HTTPS 订阅，或粘贴发布者分享的节点。")
+        layout = self._page(self.SOURCES, "从公开仓库或 HTTPS 订阅读取。也可以直接粘贴分享链接。")
         self.source_table = table(("采集源", "状态", "独立节点", "入口可达", "真连通过", "最近读取"), "sourceTable")
         self.source_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.source_table.itemSelectionChanged.connect(self._update_source_actions)
         self.source_add = button("添加采集源", self._add_source, True, "sourceAdd")
         self.source_edit = button("编辑", lambda: self._add_source(edit=True))
-        self.source_import = button("粘贴导入", self._import_nodes)
+        self.source_import = button("粘贴导入", lambda: self._import_nodes())
         self.source_toggle = button("启用 / 停用", self._toggle_source, name="sourceToggle")
         self.source_remove = button("删除来源", self._remove_source, name="sourceRemove")
         layout.addLayout(row(self.source_add, self.source_edit, self.source_import, self.source_toggle, self.source_remove))
         layout.addWidget(self.source_table, 1)
 
     def _nodes(self):
-        layout = self._page(3, "采集后自动检测入口。真连精选通过的节点可以勾选导出。")
+        layout = self._page(self.NODES, "勾选真连通过的节点，按你使用的客户端导出。")
         self.node_table = table(("勾选", "节点入口", "协议", "来源", "入口延迟", "入口状态", "真连结果"), "nodesTable")
         self.node_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.checked_nodes = set()
         self.latency_descending = None
+        self.protocol_descending = None
         header = self.node_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
@@ -334,28 +326,34 @@ class MainWindow(QMainWindow):
         header.setSortIndicatorShown(False)
         header.sectionClicked.connect(self._sort_entry_latency)
         self.node_table.horizontalHeaderItem(self.ENTRY_LATENCY_COLUMN).setToolTip("点击切换延迟从低到高或从高到低")
-        self.test_pending = button("检测待检测节点", lambda: self._start_entry_test(), True)
+        self.test_pending = button("检测待测", lambda: self._start_entry_test())
         self.test_selected = button("复测已勾选", self._test_selected)
         self.stop_entry = button("停止检测", self._stop_entry_test)
         self.stop_entry.setEnabled(False)
         self.node_table.itemChanged.connect(self._node_check_changed)
         self.verify_nodes = button("真连精选", lambda: self._start_protocol_test(), True)
-        self.export_verified = button("导出勾选", self._export_verified)
+        self.export_verified = button("导出所选", self._export_verified, True)
         self.export_verified.setToolTip("勾选真连通过的节点即可导出。")
-        layout.addLayout(row(self.test_pending, self.test_selected, self.stop_entry, self.verify_nodes, self.export_verified))
+        layout.addLayout(row(self.export_verified, self.verify_nodes, self.test_pending, self.test_selected, self.stop_entry))
         self.show_excluded = QCheckBox("显示已排除节点")
         self.show_excluded.toggled.connect(self._refresh_node_table)
-        self.verified_only = QCheckBox("只看真连通过")
-        self.verified_only.toggled.connect(self._refresh_node_table)
-        self.verified_only.toggled.connect(self.show_excluded.setDisabled)
         self.favorites_only = QCheckBox("只看收藏")
         self.favorites_only.toggled.connect(self._refresh_node_table)
+        self.node_filter = QComboBox()
+        self.node_filter.setAccessibleName("节点筛选")
+        for mode, name in (("all", "全部节点"), ("passed", "真连通过"), ("entry", "初筛通过"), ("failed", "未通过")):
+            self.node_filter.addItem(name, mode)
+        self.node_filter.currentIndexChanged.connect(self._refresh_node_table)
+        self.node_scope_clear = button("查看整个节点库", self._clear_node_scope)
+        self.node_scope_clear.hide()
+        self.node_selection = label("勾选真连通过的节点后可导出。")
         self.favorite_selected = button("收藏选中", self._favorite_nodes)
         self.remove_selected_nodes = button("删除勾选", self._delete_nodes)
         self.node_details = button("查看节点详情", self._node_details)
         self.node_table.itemSelectionChanged.connect(self._update_entry_actions)
-        layout.addLayout(row(self.show_excluded, self.verified_only, self.favorites_only))
+        layout.addLayout(row(self.node_filter, self.show_excluded, self.favorites_only, self.node_scope_clear))
         layout.addLayout(row(self.favorite_selected, self.remove_selected_nodes, self.node_details))
+        layout.addWidget(self.node_selection)
         self.entry_status = label("入口延迟取决于当前网络。TUN 或 VPN 也可能影响结果。")
         layout.addWidget(self.entry_status)
         self.node_empty = label("还没有采集结果。请先开始采集。")
@@ -363,7 +361,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.node_table, 1)
 
     def _ip(self):
-        layout = self._page(4, "在当前网络测试 Cloudflare IP，或为兼容节点对照复测。")
+        layout = self._page(self.CLOUDFLARE, "测试 Cloudflare IP，或选一个 IP 与节点原入口做对照复测。")
         self.cf_results = {
             row["address"]: IpResult(**row)
             for row in json.loads(self.store.setting("cf_ip_results", "[]"))
@@ -391,7 +389,8 @@ class MainWindow(QMainWindow):
         )
         header = self.ip_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setStretchLastSection(True)
         header.setSectionsClickable(True)
         header.sectionClicked.connect(self._sort_cf_table)
         self.ip_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -402,7 +401,7 @@ class MainWindow(QMainWindow):
         self.cf_enqueue = button("加入本机待测", self._queue_cf)
         self.cf_copy = button("复制勾选 IP", self._copy_cf)
         self.cf_save = button("导出 CSV", self._save_cf)
-        self.apply_ip = button("给节点提速", self._apply_ip, name="applyIp")
+        self.apply_ip = button("套用到节点并复测", self._apply_ip, name="applyIp")
         layout.addLayout(row(self.test_ips_button, self.cf_stop, self.cf_import, self.cf_enqueue))
         layout.addLayout(row(self.apply_ip, self.cf_copy, self.cf_save))
         self.ip_help = label("")
@@ -421,29 +420,34 @@ class MainWindow(QMainWindow):
         self._cf_view_changed()
 
     def _history(self):
-        layout = self._page(5, "选择一轮入口检测，查看日志中的已排除节点和原因。")
+        layout = self._page(self.HISTORY, "选择一条记录，查看本轮结果、排除原因和运行日志。")
         self.history_table = table(("完成时间", "任务", "状态", "结果"), "historyTable")
+        header = self.history_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.history_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.history_table.itemSelectionChanged.connect(self._update_history_actions)
         self.history_log = button("查看这次的日志", self._open_history, name="historyLog")
         self.clear_history_button = button("清除任务历史", self._clear_history)
         layout.addLayout(row(self.history_log, self.clear_history_button))
+        self.history_empty = label("还没有任务记录。首次采集完成后，结果会出现在这里。")
+        layout.addWidget(self.history_empty)
         layout.addWidget(self.history_table, 1)
 
     def _settings(self):
-        layout = self._page(6, "程序和用户数据分开存放。")
+        layout = self._page(self.SETTINGS, "调整显示、采集和导出偏好。")
+        view, view_content = panel()
+        view_content.addWidget(label("外观", "sectionTitle"))
+        sizes = QComboBox()
+        sizes.setObjectName("displayFontSize")
+        sizes.setAccessibleName("界面字号")
+        sizes.addItems(("标准字号", "大字"))
+        sizes.setCurrentIndex(self.store.setting("font_size", "15") == "17")
+        sizes.currentIndexChanged.connect(self._set_font_size)
+        view_content.addLayout(row(label("界面字号"), sizes))
+        layout.addWidget(view)
         card, content = panel()
-        content.addWidget(label("本地数据库", "sectionTitle"))
-        path = label(str(self.store.path))
-        path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        content.addWidget(path)
-        content.addWidget(label("默认导出格式", "sectionTitle"))
-        options = QComboBox()
-        options.setObjectName("preferredFormat")
-        options.addItems([name for name, _ in VERIFIED_FORMATS])
-        options.setCurrentIndex(self.preferred_format)
-        options.currentIndexChanged.connect(self._save_format)
-        content.addWidget(options)
+        content.addWidget(label("采集与检测", "sectionTitle"))
         self.auto_verify = QCheckBox("采集完成后继续真连精选")
         self.auto_verify.setChecked(self.store.setting("auto_verify_after_collection", "0") == "1")
         self.auto_verify.toggled.connect(lambda value: self.store.set_setting("auto_verify_after_collection", "1" if value else "0"))
@@ -473,17 +477,39 @@ class MainWindow(QMainWindow):
         content.addWidget(intervals)
         content.addWidget(label("软件打开时定时读取已启用的来源。已有任务运行时跳过本轮。"))
         layout.addWidget(card)
+        export, export_content = panel()
+        export_content.addWidget(label("导出", "sectionTitle"))
+        options = QComboBox()
+        options.setObjectName("preferredFormat")
+        options.setAccessibleName("默认导出格式")
+        options.addItems([name for name, _ in VERIFIED_FORMATS])
+        options.setCurrentIndex(self.preferred_format)
+        options.currentIndexChanged.connect(self._save_format)
+        export_content.addLayout(row(label("默认格式"), options))
+        layout.addWidget(export)
+        data, data_content = panel()
+        data_content.addWidget(label("本地数据", "sectionTitle"))
+        directory = button("打开数据目录", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.store.path.parent))))
+        directory.setToolTip(str(self.store.path.parent))
+        data_content.addLayout(row(directory))
+        layout.addWidget(data)
         layout.addStretch()
 
+    def _set_font_size(self, index):
+        size = 17 if index else 15
+        self.store.set_setting("font_size", str(size))
+        apply_appearance(size)
+        for widget in (self.node_table, self.source_table, self.ip_table, self.history_table):
+            widget.verticalHeader().setDefaultSectionSize(40 if index else 36)
+
     def _about(self):
-        layout = self._page(7, f"节点航线 · {__version__}")
+        layout = self._page(self.ABOUT, f"节点航线 · {__version__}")
         card, content = panel()
         content.addWidget(label("免费开源的本地节点采集与优选工具", "sectionTitle"))
         content.addWidget(label(
             "支持 GitHub 仓库、订阅及粘贴导入，本地解析和去重。"
             "支持节点真连、导出以及 Cloudflare 本机优选和对照复测。"
         ))
-        content.addWidget(label("Python · PySide6 / Qt Widgets · SQLite"))
         self.update_status = label("手动从 GitHub 查询正式发布版本。")
         content.addWidget(self.update_status)
         self.check_updates_button = button("检查更新", self._check_updates, True)
@@ -578,6 +604,8 @@ class MainWindow(QMainWindow):
             if repo in results:
                 read_at, state, count = results[repo]
                 self.source_table.item(index, 5).setToolTip(f"{read_at} · {state} · {count} 条候选")
+        enabled_count = sum(enabled for _, enabled in self.source_rows)
+        self.overview_sources.setText(f"已启用 {enabled_count} 个来源" if enabled_count else "请先启用或添加采集源。")
         self._update_start_buttons()
 
     def _update_source_actions(self):
@@ -595,15 +623,15 @@ class MainWindow(QMainWindow):
             return
         current = self.source_rows[index][0] if edit else None
         initial = (self.store.subscription_url(current) or current) if current else ""
-        text, accepted = QInputDialog.getText(
-            self, "编辑采集源" if edit else "添加采集源", "GitHub 公开仓库或 HTTPS 订阅地址", text=initial,
-        )
-        if not accepted:
-            return
+        dialog = SourceDialog(self, initial=initial if edit else None)
         try:
-            repo, url = normalize_source(text)
-        except ValueError as error:
-            QMessageBox.information(self, "检查来源", str(error))
+            if not dialog.exec():
+                return
+            repo, url, content = dialog.value
+        finally:
+            dialog.deleteLater()
+        if content is not None:
+            self._import_nodes(content)
             return
         if edit:
             changed = self.store.edit_source(current, repo, url)
@@ -616,13 +644,16 @@ class MainWindow(QMainWindow):
             return
         self._refresh_sources()
 
-    def _import_nodes(self):
+    def _import_nodes(self, text=None):
         if self._task_running():
             return
-        text, accepted = QInputDialog.getMultiLineText(
-            self, "粘贴导入节点", "粘贴分享文字、节点链接、Base64 列表或 YAML / JSON 配置。"
-        )
-        if not accepted or not text.strip():
+        if text is None:
+            text, accepted = QInputDialog.getMultiLineText(
+                self, "粘贴导入节点", "粘贴分享文字、节点链接、Base64 列表或 YAML / JSON 配置。"
+            )
+            if not accepted:
+                return
+        if not text.strip():
             return
         if len(text.encode("utf-8")) > MAX_FILE_BYTES:
             QMessageBox.warning(self, "内容过大", "粘贴内容请控制在 2 MiB 以内。")
@@ -646,7 +677,8 @@ class MainWindow(QMainWindow):
         self._refresh_sources()
         self._refresh_history()
         self._refresh_nodes()
-        self.navigate(3)
+        self._clear_node_scope()
+        self.navigate(self.NODES)
         self.status.setText(detail)
 
     def _toggle_source(self):
@@ -707,14 +739,131 @@ class MainWindow(QMainWindow):
         is_idle = not self._task_running()
         can_start = has_sources and is_idle
         self.home_start.setEnabled(can_start)
-        self.collect_start.setEnabled(can_start)
         self.home_start.setToolTip("" if has_sources else "请先在采集源中启用一个来源。")
-        self.collect_start.setToolTip(self.home_start.toolTip())
         self.clear_history_button.setEnabled(is_idle)
         self.check_updates_button.setEnabled(is_idle)
         self._update_ip_actions()
         self._update_source_actions()
         self._update_entry_actions()
+        self._refresh_dashboard()
+
+    def _paint_stages(self, completed, current=None):
+        for index, stage in enumerate(self.dashboard_stages):
+            prefix = "✓  " if index < completed else "●  " if index == current else "○  "
+            stage.setText(prefix + ("读取来源", "入口初筛", "真连验证")[index])
+            stage.setProperty("stage", "done" if index < completed else "active" if index == current else "")
+            stage.style().unpolish(stage)
+            stage.style().polish(stage)
+
+    def _dashboard_progress(self, step, title, detail, done, total):
+        if not self.tracking_round:
+            return
+        if self.dashboard_active != step:
+            self.dashboard_active = step
+            self._paint_stages(step, step)
+        self.phase.setText(("正在采集", "正在初筛", "正在真连")[step])
+        self.overview.setText(title)
+        self.counts.setText(detail)
+        self.counts.show()
+        self.progress.setRange(0, max(total, 1))
+        self.progress.setValue(min(done, max(total, 1)))
+        self.progress.show()
+        self.home_start.hide()
+        self.home_result.hide()
+        self.home_auto_verify.hide()
+        self.diagnosis.hide()
+        self.stop.show()
+
+    def _finish_dashboard(self, kind, note="", *, stages, issue=""):
+        if not self.tracking_round:
+            return
+        self.dashboard_active = None
+        self.dashboard_round.update(kind=kind, note=note, stages=stages, issue=issue)
+        self.store.set_setting("dashboard_round", json.dumps(self.dashboard_round, ensure_ascii=False))
+        self._refresh_dashboard()
+
+    def _refresh_dashboard(self):
+        fingerprints = self.dashboard_round.get("nodes")
+        total, tested, reachable, verified, passed = self.store.dashboard_counts(fingerprints)
+        round_kind = self.dashboard_round.get("kind")
+        self.dashboard_caption.setText(
+            "本轮采集与检测" if self.dashboard_active is not None else "最近一轮采集与检测" if fingerprints is not None else
+            "本机节点概况" if total else "首次采集"
+        )
+        for widget, value in zip(self.dashboard_metrics, (
+            total if total or (fingerprints is not None and round_kind) else None,
+            reachable if tested else None,
+            passed if verified else None,
+        )):
+            widget.setText("—" if value is None else str(value))
+            widget.setEnabled(bool(value) and self.dashboard_active is None)
+        if self.dashboard_active is not None:
+            return
+        self.progress.hide()
+        self.stop.hide()
+        self.home_start.show()
+        self.home_auto_verify.setVisible(not round_kind)
+        self.home_result.setEnabled(not self._task_running())
+        self._paint_stages(self.dashboard_round.get("stages", 0))
+        note = self.dashboard_round.get("note", "")
+        issue = self.dashboard_round.get("issue", "")
+        source_warning = self.dashboard_round.get("source_warning", "")
+        problem = "\n".join(part for part in (source_warning, issue) if part)
+        self.diagnosis_message.setText(problem)
+        self.diagnosis.setVisible(bool(problem))
+        self.phase.setText(round_kind or "本机运行")
+        self.home_start.setText("重新采集" if round_kind else "开始采集")
+        self.home_result.show()
+        if not total and round_kind == "采集失败":
+            title, action = "本轮没有采到节点", "检查采集源"
+        elif round_kind == "等待检测" and total:
+            title, action = f"{total} 条候选已保存", "继续检测"
+        elif passed:
+            title, action = f"找到 {passed} 个可用节点", "查看并导出"
+        elif verified:
+            title, action = "本轮暂无可用节点" if fingerprints is not None else "暂无可用节点", "查看未通过节点"
+        elif reachable or (total and round_kind == "初筛完成" and self.store.verification_candidates(fingerprints)):
+            title, action = "初筛完成，可以继续验证", "开始真连验证"
+        elif total and tested and round_kind == "初筛完成":
+            title, action = "本轮暂无可用节点", "查看未通过节点" if problem else "查看节点"
+        elif total:
+            title, action = f"{total} 条候选已保存", "查看节点"
+        else:
+            title, action = "采集并检测节点", ""
+            note = note or "从已启用的来源采集，软件会自动检查节点入口。"
+        self.overview.setText(title)
+        if passed:
+            note = (note + " " if note else "") + "勾选节点后，选择客户端并导出。"
+        self.counts.setText(note)
+        self.counts.setVisible(bool(self.counts.text()))
+        self.home_result.setText(action)
+        self.home_result.setVisible(bool(action))
+        self.home_start.setProperty("role", "secondary" if action else "primary")
+        self.home_start.style().unpolish(self.home_start)
+        self.home_start.style().polish(self.home_start)
+
+    def _open_dashboard_result(self):
+        action = self.home_result.text()
+        nodes = self.dashboard_round.get("nodes")
+        if action == "检查采集源":
+            self.navigate(self.SOURCES)
+        elif action == "继续检测":
+            self.tracking_round = True
+            self.chain_protocol = self.auto_verify.isChecked()
+            self.chain_candidates = nodes or []
+            self.chain_proxy_confirmed = False
+            self._start_entry_test(nodes, automatic=True)
+        elif action == "开始真连验证":
+            self._start_protocol_test(selected=nodes, dashboard=True)
+        else:
+            self._show_dashboard_nodes({"查看并导出": "passed", "查看未通过节点": "failed"}.get(action, "all"))
+
+    def _stop_dashboard(self):
+        self.stop.setEnabled(False)
+        if self.collection is not None:
+            self.stop_collection()
+        else:
+            self._stop_entry_test()
 
     def _set_collection_interval(self, minutes):
         self.store.set_setting("collection_interval", str(minutes))
@@ -730,15 +879,19 @@ class MainWindow(QMainWindow):
         if self._task_running() or not repositories:
             return
         if not scheduled:
-            self.navigate(1)
+            self.navigate(self.HOME)
+        self.tracking_round = True
+        self.dashboard_round = {"nodes": []}
+        self.node_scope = None
+        self.node_scope_clear.hide()
         self.chain_protocol = self.auto_verify.isChecked()
         self.chain_candidates = []
         self.chain_proxy_confirmed = False
         self._start_log()
         title = "开始定时采集" if scheduled else "开始采集"
         self._append_log(f"{title} · {len(repositories)} 个已启用来源。")
-        self.progress.setRange(0, len(repositories))
-        self.progress.setValue(0)
+        self.counts.show()
+        self._dashboard_progress(0, "正在读取采集源", f"已读取 0 / {len(repositories)} 个来源", 0, len(repositories))
         worker = CollectionWorker(self.store, repositories, self)
         self.collection = worker
         worker.progress.connect(self._collection_progress)
@@ -755,30 +908,30 @@ class MainWindow(QMainWindow):
             self.collection.cancel()
 
     def _collection_progress(self, step, title, detail):
-        self.phase.setText(title)
         self.status.setText(title)
-        self.counts.setText(detail)
-        self.progress.setValue(step)
+        self._dashboard_progress(0, title, detail, step, self.progress.maximum())
 
     def _collection_outcome(self, state, inserted, duplicates, failures):
         detail = f"新增 {inserted} 条待检测，跳过 {duplicates} 条重复"
         if failures:
             detail += f"，{failures} 个来源失败"
-        self.phase.setText(f"任务{state}")
         self.status.setText(detail)
-        self.counts.setText(detail)
         self._append_log(detail + "。")
         self.store.record_task("节点采集", state, detail, "\n".join(self.logs))
         self.stop.setEnabled(False)
+        fingerprints = sorted(self.collection.task.seen)
+        self.dashboard_round["nodes"] = fingerprints
+        if failures:
+            self.dashboard_round["source_warning"] = f"{failures} 个采集源读取失败，可在采集源页面查看最近读取结果。"
+        heading = {"已完成": "采集完成", "失败": "采集失败", "已停止": "本轮已停止"}[state]
+        self._finish_dashboard(heading, detail, stages=int(state == "已完成"))
         self._refresh_nodes()
         self.auto_test_entries = state == "已完成"
         if self.chain_protocol and self.auto_test_entries:
-            self.chain_candidates = list(self.collection.task.seen)
+            self.chain_candidates = fingerprints
         elif not self.auto_test_entries:
             self.chain_protocol = False
         self._refresh_sources()
-        if state == "已完成" and self.pages.currentIndex() == 1:
-            self.navigate(3)
         self._refresh_history()
 
     def _release_collection(self):
@@ -790,6 +943,8 @@ class MainWindow(QMainWindow):
         elif self.auto_test_entries:
             self.auto_test_entries = False
             self._start_entry_test(automatic=True)
+        else:
+            self.tracking_round = False
 
     def _node_check_changed(self, item):
         if item.column() != 0:
@@ -817,13 +972,28 @@ class MainWindow(QMainWindow):
             for index in range(self.node_table.rowCount())
         )
         self.export_verified.setEnabled(idle and has_verified_selection)
+        self.node_selection.setText(
+            f"已选 {len(selected)} 条 · 可导出其中真连通过的节点" if selected
+            else "勾选真连通过的节点后可导出。"
+        )
         self.favorite_selected.setEnabled(idle and bool(selected))
         self.remove_selected_nodes.setEnabled(idle and bool(selected))
         self.node_details.setEnabled(self.node_table.currentRow() >= 0)
 
-    def _view_verified(self):
-        self.verified_only.setChecked(True)
-        self.navigate(3)
+    def _show_dashboard_nodes(self, mode):
+        self.node_scope = self.dashboard_round.get("nodes")
+        self.node_scope_clear.setVisible(self.node_scope is not None)
+        self.favorites_only.setChecked(False)
+        self.show_excluded.setChecked(mode in ("all", "failed"))
+        self.node_filter.setCurrentIndex(self.node_filter.findData(mode))
+        self._refresh_node_table()
+        self.navigate(self.NODES)
+
+    def _clear_node_scope(self):
+        self.node_scope = None
+        self.node_scope_clear.hide()
+        self.node_filter.setCurrentIndex(0)
+        self._refresh_node_table()
 
     def _favorite_nodes(self):
         selected = self._checked_fingerprints()
@@ -886,7 +1056,9 @@ class MainWindow(QMainWindow):
     def _start_entry_test(self, selected=None, automatic=False):
         if self._task_running():
             return
-        candidates = self.store.entry_candidates(selected)
+        if automatic and selected is None:
+            selected = self.dashboard_round.get("nodes")
+        candidates = self.store.entry_candidates(selected, pending_only=automatic)
         if not candidates:
             if automatic:
                 self._append_log("本轮没有待检测的节点。")
@@ -902,6 +1074,8 @@ class MainWindow(QMainWindow):
                 self.entry_status.setText("已暂缓检测。可以稍后从节点管理页重新开始。")
                 self.status.setText("已暂缓入口检测")
                 self._append_log("警告 · 检测到代理配置，用户暂缓入口检测。")
+                self._finish_dashboard("等待检测", "候选已保存。可以调整网络后继续本轮检测。", stages=1)
+                self.tracking_round = False
                 return
             if automatic:
                 self.chain_proxy_confirmed = True
@@ -914,6 +1088,7 @@ class MainWindow(QMainWindow):
         self._append_log(f"开始本机入口检测 · {len(candidates)} 条候选节点。")
         self.entry_status.setText(f"正在检测入口 · 已处理 0 / {len(candidates)} 条")
         self.status.setText("正在进行本机入口检测")
+        self._dashboard_progress(1, "正在检查节点入口", f"已检测 0 / {len(candidates)} 条", 0, len(candidates))
         worker = EntryTestWorker(self.store, candidates, self)
         self._start_node_worker(worker, self._entry_progress, self._entry_outcome)
 
@@ -924,6 +1099,7 @@ class MainWindow(QMainWindow):
         worker.finished.connect(self._release_entry_test)
         self._update_start_buttons()
         self.stop_entry.setEnabled(True)
+        self.stop.setEnabled(True)
         worker.start()
 
     def _finish_protocol_chain(self):
@@ -934,20 +1110,29 @@ class MainWindow(QMainWindow):
         self.chain_candidates = []
         if enabled and candidates:
             self._start_protocol_test(selected=candidates, automatic=True)
+        else:
+            self.tracking_round = False
 
-    def _start_protocol_test(self, *, selected=None, automatic=False):
+    def _start_protocol_test(self, *, selected=None, automatic=False, dashboard=False):
         if self._task_running():
             return
-        candidates = self.store.verification_candidates(selected if automatic else self._checked_fingerprints() or None)
+        scope = selected if automatic or dashboard else self._checked_fingerprints() or self.node_scope
+        candidates = self.store.verification_candidates(scope)
         if not candidates:
             if automatic:
                 self._append_log("本轮没有符合条件的候选可做真连。")
+                self._finish_dashboard("检测完成", "本轮没有符合条件的候选可继续真连。", stages=2)
+                self.tracking_round = False
             else:
                 QMessageBox.information(self, "没有待精选节点", "请先检测入口，或勾选入口可达的节点重新验证。")
             return
         core = bundled_core()
         if not core.is_file():
-            QMessageBox.warning(self, "缺少检测核心", "请完整解压节点航线发行包后运行。")
+            if automatic:
+                self._finish_dashboard("真连暂未开始", stages=2, issue="缺少检测核心，请完整解压节点航线发行包。")
+                self.tracking_round = False
+            else:
+                QMessageBox.warning(self, "缺少检测核心", "请完整解压节点航线发行包后运行。")
             return
         notice = f"将通过 {len(candidates)} 条候选节点访问 {PROBE_HOST}，使用临时本机进程进行验证。"
         check_exit = self.check_exit.isChecked()
@@ -962,7 +1147,14 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel,
             )
             if proceed != QMessageBox.StandardButton.Ok:
+                if automatic:
+                    self._finish_dashboard("初筛完成", "可稍后启动真连验证。", stages=2)
+                    self.tracking_round = False
                 return
+        if dashboard:
+            self.tracking_round = True
+            if scope is None:
+                self.dashboard_round["nodes"] = [row[0] for row in candidates]
         if not automatic:
             self._start_log()
         log_start = len(self.logs)
@@ -1001,6 +1193,8 @@ class MainWindow(QMainWindow):
             detail = f"真连精选 · 已处理 {done} / {total} 条，通过 {passed} 条"
             self.entry_status.setText(detail)
             self.status.setText(detail)
+            self._dashboard_progress(2, "正在验证节点能否使用", f"已验证 {done} / {total} 条，通过 {passed} 条",
+                                     done, total)
 
     def _protocol_outcome(self, state, done, total, passed):
         detail = f"真连精选{state} · 已处理 {done} / {total} 条，通过 {passed} 条"
@@ -1019,6 +1213,13 @@ class MainWindow(QMainWindow):
                 details.append(f"{entry_address(host, port)} · {protocol} · {VERIFY_LABELS[result.status]}{latency}")
         self.store.record_task("真连精选", state, detail, "\n".join(self.logs[self.protocol_log_start:] + details))
         self.stop_entry.setEnabled(False)
+        failed = Counter(result.status for result in task.results.values() if result.status != "passed")
+        issue = ""
+        if failed and not passed:
+            issue = "本轮真连结果 · " + "，".join(f"{VERIFY_LABELS[key]} {count} 条" for key, count in failed.items())
+        heading = {"已完成": "检测完成", "失败": "真连未完成", "已停止": "本轮已停止"}[state]
+        self._finish_dashboard(heading, f"已验证 {done} / {total} 条。", stages=3 if state == "已完成" else 2, issue=issue)
+        self.tracking_round = False
         self._refresh_nodes()
         self._refresh_sources()
         self._refresh_history()
@@ -1028,6 +1229,8 @@ class MainWindow(QMainWindow):
             detail = f"入口检测 · 已处理 {done} / {total} 条，可达 {reachable} 条"
             self.entry_status.setText(detail)
             self.status.setText(detail)
+            self._dashboard_progress(1, "正在检查节点入口", f"已检测 {done} / {total} 条，通过 {reachable} 条",
+                                     done, total)
 
     def _entry_outcome(self, state, done, total, reachable):
         task = self.entry_worker.task
@@ -1046,6 +1249,9 @@ class MainWindow(QMainWindow):
             )
         self.store.record_task("本机入口检测", state, detail, "\n".join(history))
         self.stop_entry.setEnabled(False)
+        heading = {"已完成": "初筛完成", "失败": "初筛未完成", "已停止": "本轮已停止"}[state]
+        issue = f"入口初筛排除 {excluded_count} 条，可在任务记录查看原因。" if excluded_count and not reachable else ""
+        self._finish_dashboard(heading, f"已检测 {done} / {total} 条。", stages=2 if state == "已完成" else 1, issue=issue)
         self._refresh_nodes()
         self._refresh_sources()
         self._refresh_history()
@@ -1061,39 +1267,42 @@ class MainWindow(QMainWindow):
             self._finish_protocol_chain()
         elif self.chain_protocol:
             self.chain_protocol = False
+            self.tracking_round = False
+        else:
+            self.tracking_round = False
 
     def _refresh_nodes(self):
-        total = self.store.node_count()
-        self.overview.setText("本地采集结果" if total else "开始采集")
-        self.overview_detail.setText(
-            "查看已保存的节点和入口检测结果。" if total
-            else "软件会使用已启用的来源采集、去重并检测节点入口。"
-        )
-        self.node_total.setText(str(self.store.verified_count()))
-        self.metrics.setVisible(bool(total))
-        self.home_nodes.setVisible(bool(total))
-        self.home_result_actions.setVisible(bool(total))
-        recent = map(node_columns, self.store.entry_overview(limit=5, verified_only=True))
-        fill_table(self.home_nodes, [(address, protocol, status) for address, protocol, _, _, status in recent])
+        self._refresh_dashboard()
         self._refresh_node_table()
 
     def _sort_entry_latency(self, column):
         if column == self.ENTRY_LATENCY_COLUMN:
             self.latency_descending = self.latency_descending is False
+            self.protocol_descending = None
+            self._refresh_node_table()
+        elif column == self.VERIFICATION_COLUMN:
+            self.protocol_descending = self.protocol_descending is False
+            self.latency_descending = None
             self._refresh_node_table()
         header = self.node_table.horizontalHeader()
-        order = Qt.SortOrder.DescendingOrder if self.latency_descending else Qt.SortOrder.AscendingOrder
-        header.setSortIndicator(self.ENTRY_LATENCY_COLUMN, order)
-        header.setSortIndicatorShown(self.latency_descending is not None)
+        protocol = self.protocol_descending is not None
+        descending = self.protocol_descending if protocol else self.latency_descending
+        order = Qt.SortOrder.DescendingOrder if descending else Qt.SortOrder.AscendingOrder
+        header.setSortIndicator(self.VERIFICATION_COLUMN if protocol else self.ENTRY_LATENCY_COLUMN, order)
+        header.setSortIndicatorShown(descending is not None)
 
     def _refresh_node_table(self):
+        mode = self.node_filter.currentData()
         nodes = self.store.entry_overview(
-            latency_descending=self.latency_descending, include_excluded=self.show_excluded.isChecked(),
-            include_verification=True, verified_only=self.verified_only.isChecked(),
-            favorites_only=self.favorites_only.isChecked(),
+            latency_descending=self.latency_descending, protocol_sort=self.protocol_descending,
+            include_excluded=self.show_excluded.isChecked() or mode == "failed",
+            include_verification=True, verified_only=mode == "passed",
+            favorites_only=self.favorites_only.isChecked(), fingerprints=self.node_scope, result_filter=mode,
         )
-        if self.verified_only.isChecked():
-            self.node_empty.setText("当前没有真连通过的节点。可关闭筛选，为入口可达的节点执行真连精选。")
+        if mode == "passed":
+            self.node_empty.setText("当前没有真连通过的节点。可切到「初筛通过」继续检测。")
+        elif mode == "failed":
+            self.node_empty.setText("当前没有未通过的记录。")
         elif not self.show_excluded.isChecked():
             self.node_empty.setText("当前列表没有节点。可开始采集，或勾选「显示已排除节点」。")
         else:
@@ -1128,6 +1337,9 @@ class MainWindow(QMainWindow):
                 item.setCheckState(state)
                 verified = verification_ready(node[5], node[1]) and node[-2] == "passed"
                 self.node_table.item(index, self.VERIFICATION_COLUMN).setData(Qt.ItemDataRole.UserRole, verified)
+                if verified:
+                    self.node_table.item(index, self.VERIFICATION_COLUMN).setForeground(QColor("#14664c"))
+                self.node_table.item(index, 1).setToolTip(self.node_table.item(index, 1).text())
         finally:
             self.node_table.blockSignals(False)
         self._update_entry_actions()
@@ -1391,7 +1603,7 @@ class MainWindow(QMainWindow):
         rows = [node for node in self.store.entry_overview(limit=250) if node[1] in {"vless", "trojan", "vmess"}]
         pasted = "粘贴自有 Worker 或 VPS 节点链接"
         choices = [pasted, *(f"{i}. {entry_address(node[2], node[3])} · {node[1]}" for i, node in enumerate(rows, 1))]
-        choice, accepted = QInputDialog.getItem(self, "选择要提速的节点", "节点", choices, editable=False)
+        choice, accepted = QInputDialog.getItem(self, "选择要复测的节点", "节点", choices, editable=False)
         if not accepted:
             return
         if choice == pasted:
@@ -1446,6 +1658,12 @@ class MainWindow(QMainWindow):
             (task["ended_at"], task["name"], task["status"], task["detail"])
             for task in self.history
         ])
+        self.history_empty.setVisible(not self.history)
+        self.history_table.setVisible(bool(self.history))
+        self.overview_recent.setText(
+            f"{self.history[0]['name']} · {self.history[0]['status']}" if self.history else "还没有任务记录"
+        )
+        self.overview_history.setVisible(bool(self.history))
         self._update_history_actions()
 
     def _update_history_actions(self):

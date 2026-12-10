@@ -2,14 +2,15 @@ import ssl
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QCoreApplication, QStandardPaths, QTimer
+from PySide6.QtCore import QCoreApplication, QLibraryInfo, QStandardPaths, QTimer, QTranslator
 from PySide6.QtWidgets import QApplication
 
 from node_route import __version__
+from node_route.appearance import app_icon, apply_appearance, bundled_font_families
 from node_route.collection import DEFAULT_SOURCES
 from node_route.storage import Store
 from node_route.verify import ProtocolTest, bundled_core
-from node_route.window import MainWindow, STYLE, app_icon
+from node_route.window import MainWindow
 
 
 def main():
@@ -19,7 +20,9 @@ def main():
     app.setApplicationDisplayName("节点航线")
     app.setWindowIcon(app_icon())
     app.setStyle("Fusion")
-    app.setStyleSheet(STYLE)
+    translator = QTranslator(app)
+    if translator.load("qtbase_zh_CN", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)):
+        app.installTranslator(translator)
     args = app.arguments()[1:]
     if "--data-dir" in args:
         index = args.index("--data-dir")
@@ -31,6 +34,7 @@ def main():
             QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation)
         )
     store = Store(data_dir / "node-route.sqlite3", DEFAULT_SOURCES)
+    apply_appearance(17 if store.setting("font_size", "15") == "17" else 15)
     if "--verify-smoke-test" in args:
         if "--data-dir" not in args:
             raise SystemExit("--verify-smoke-test requires an isolated --data-dir")
@@ -41,7 +45,9 @@ def main():
     window = MainWindow(store)
     window.show()
     if "--smoke-test" in args:
-        if window.pages.count() != 8:
+        if window.pages.count() != len(window.PAGE_NAMES):
+            return 1
+        if getattr(sys, "frozen", False) and not bundled_font_families():
             return 1
         ssl.create_default_context()
         QTimer.singleShot(100, app.quit)

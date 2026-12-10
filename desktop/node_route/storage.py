@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from contextlib import closing
 from datetime import datetime
@@ -233,12 +234,16 @@ class Store:
 
     def entry_overview(
         self, limit=1000, *, latency_descending=None, include_excluded=True,
-        include_verification=False, verified_only=False, favorites_only=False,
+        include_verification=False, verified_only=False, favorites_only=False, fingerprints=None,
+        result_filter=None, protocol_sort=None,
     ):
         order = "n.rowid DESC"
         if latency_descending is not None:
             direction = "DESC" if latency_descending else "ASC"
             order = f"c.latency_ms IS NULL, c.latency_ms {direction}, n.rowid DESC"
+        if protocol_sort is not None:
+            direction = "DESC" if protocol_sort else "ASC"
+            order = f"p.latency_ms IS NULL, p.latency_ms {direction}, n.rowid DESC"
         parameters = (limit,)
         filter_clause = ""
         if verified_only:
@@ -250,6 +255,17 @@ class Store:
         if favorites_only:
             clause = "EXISTS (SELECT 1 FROM favorite_nodes AS f WHERE f.fingerprint = n.fingerprint)"
             filter_clause = f"{filter_clause} AND {clause}" if filter_clause else f"WHERE {clause}"
+        if result_filter == "entry":
+            clause = "c.status = 'reachable'"
+            filter_clause = f"{filter_clause} AND {clause}" if filter_clause else f"WHERE {clause}"
+        if result_filter == "failed":
+            clause = ("(c.status IN ('timeout', 'unreachable', 'dns_failed', 'non_public')"
+                      " OR (p.status IS NOT NULL AND p.status != 'passed'))")
+            filter_clause = f"{filter_clause} AND {clause}" if filter_clause else f"WHERE {clause}"
+        if fingerprints is not None:
+            clause = "n.fingerprint IN (SELECT value FROM json_each(?))"
+            filter_clause = f"{filter_clause} AND {clause}" if filter_clause else f"WHERE {clause}"
+            parameters = (*parameters[:-1], json.dumps(fingerprints), limit)
         verification = ", p.status, p.latency_ms" if include_verification else ""
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute(
@@ -265,17 +281,35 @@ class Store:
                 parameters,
             ).fetchall()
 
-    def entry_candidates(self, selected=None):
+    def dashboard_counts(self, fingerprints=None):
+        scope = "WHERE n.fingerprint IN (SELECT value FROM json_each(?))" if fingerprints is not None else ""
+        parameters = (json.dumps(fingerprints),) if fingerprints is not None else ()
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute(f"""
+                SELECT COUNT(*),
+                       COUNT(c.status),
+                       COUNT(CASE WHEN c.status = 'reachable' THEN 1 END),
+                       COUNT(CASE WHEN {VERIFICATION_READY} THEN p.status END),
+                       COUNT(CASE WHEN {VERIFICATION_READY} AND p.status = 'passed' THEN 1 END)
+                FROM collected_nodes AS n
+                LEFT JOIN entry_checks AS c USING(fingerprint)
+                LEFT JOIN protocol_checks AS p USING(fingerprint)
+                {scope}
+            """, parameters).fetchone()
+
+    def entry_candidates(self, selected=None, *, pending_only=False):
         columns = "SELECT n.fingerprint, n.uri, n.protocol, n.host, n.port FROM collected_nodes AS n"
+        pending = "NOT EXISTS (SELECT 1 FROM entry_checks AS c WHERE c.fingerprint = n.fingerprint)"
         with closing(sqlite3.connect(self.path)) as db:
             if selected is None:
                 return db.execute(
-                    columns + """
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM entry_checks AS c WHERE c.fingerprint = n.fingerprint
-                    )
-                    ORDER BY n.rowid DESC
-                    """
+                    f"{columns} WHERE {pending} ORDER BY n.rowid DESC"
+                ).fetchall()
+            if pending_only:
+                return db.execute(
+                    f"{columns} WHERE {pending} AND n.fingerprint IN (SELECT value FROM json_each(?)) "
+                    "ORDER BY n.rowid DESC",
+                    (json.dumps(selected),),
                 ).fetchall()
             return [
                 row

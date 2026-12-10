@@ -4,6 +4,7 @@
 - Qt 6.10.2、PySide6 Essentials 6.10.2 和 Shiboken 6.10.2 的开放源代码发行版许可包含 LGPL-3.0。随附 `licenses/LGPL-3.0-only.txt` 和 `licenses/GPL-3.0-only.txt`。应用以独立动态库加载 Qt 组件。
 - PyInstaller 6.19.0 启动加载器，许可证及打包例外见 `licenses/PyInstaller-COPYING.txt`。
 - PyYAML 6.0.3，MIT。随附 `licenses/PyYAML-LICENSE.txt`。
+- Noto Sans SC，SIL Open Font License 1.1。随附 `licenses/NotoSansSC-OFL.txt`。 [字体与许可证](https://github.com/google/fonts/tree/a85815a42757630ce188fdad368c2dfc444d4773/ofl/notosanssc)
 
 对应来源和上游归属声明
 

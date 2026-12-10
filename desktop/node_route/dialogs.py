@@ -8,12 +8,15 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QGridLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPushButton,
+    QPlainTextEdit,
     QRadioButton,
     QVBoxLayout,
 )
 
+from .collection import normalize_source
 from .demo import FORMATS
 from .verified_export import VERIFIED_FORMATS, render_verified
 
@@ -25,16 +28,94 @@ def label(text, style="subtle"):
     return result
 
 
+class SourceDialog(QDialog):
+    def __init__(self, parent, *, initial=None):
+        super().__init__(parent)
+        title = "编辑采集源" if initial is not None else "添加采集源"
+        self.setWindowTitle(title)
+        self.setMinimumWidth(440)
+        self.value = None
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+        layout.addWidget(label(title, "dialogTitle"))
+        self.kind = QComboBox()
+        self.kind.setAccessibleName("来源类型")
+        self.kind.addItems(("HTTPS 订阅", "GitHub 仓库"))
+        if initial is None:
+            self.kind.addItem("粘贴节点")
+        layout.addWidget(self.kind)
+        self.help = label("")
+        layout.addWidget(self.help)
+        self.address = QLineEdit(initial or "")
+        self.address.setAccessibleName("来源地址")
+        layout.addWidget(self.address)
+        self.paste = QPlainTextEdit()
+        self.paste.setAccessibleName("节点内容")
+        self.paste.setPlaceholderText("粘贴节点链接、分享文字或配置内容")
+        self.paste.setMaximumHeight(130)
+        layout.addWidget(self.paste)
+        self.error = label("")
+        layout.addWidget(self.error)
+        buttons = QDialogButtonBox()
+        self.save = buttons.addButton("保存" if initial is not None else "添加", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.save.setProperty("role", "primary")
+        buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
+        buttons.accepted.connect(self._accept_input)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.kind.currentIndexChanged.connect(self._change_kind)
+        if initial and not initial.startswith("https://"):
+            self.kind.setCurrentIndex(1)
+        self._change_kind()
+        self.address.setFocus()
+
+    def _change_kind(self):
+        kind = self.kind.currentIndex()
+        self.address.setVisible(kind < 2)
+        self.paste.setVisible(kind == 2)
+        self.help.setText(("粘贴提供方给你的 HTTPS 订阅地址。", "粘贴公开仓库首页地址，也可填 owner/repo。",
+                           "支持分享文字、节点链接、Base64 列表和 YAML / JSON 配置。")[kind])
+        self.address.setPlaceholderText(("https://example.org/sub.txt", "https://github.com/owner/repo", "")[kind])
+        self.error.hide()
+
+    def _accept_input(self):
+        kind = self.kind.currentIndex()
+        try:
+            if kind == 2:
+                content = self.paste.toPlainText().strip()
+                if not content:
+                    raise ValueError("请先粘贴分享内容。")
+                self.value = (None, None, content)
+            else:
+                repository, url = normalize_source(self.address.text())
+                if bool(url) != (kind == 0):
+                    raise ValueError("请检查所选来源类型和输入的地址。")
+                self.value = (repository, url, None)
+        except ValueError as error:
+            self.error.setText(str(error))
+            self.error.show()
+            return
+        self.accept()
+
+
 class VerifiedExportDialog(QDialog):
     def __init__(self, uris, parent, *, selected_count, preferred=0):
         super().__init__(parent)
-        self.setWindowTitle("导出真连通过的节点")
-        self.setMinimumWidth(420)
+        self.setWindowTitle("导出节点")
+        self.setMinimumWidth(440)
         self.uris = uris
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(10)
+        layout.addWidget(label("导出节点", "dialogTitle"))
         layout.addWidget(label(f"已勾选 {selected_count} 条，真连通过 {len(uris)} 条。"))
+        layout.addWidget(label("你使用哪个客户端？"))
         self.formats = QComboBox()
-        self.formats.addItems([name for name, _ in VERIFIED_FORMATS])
+        self.formats.setAccessibleName("客户端格式")
+        self.formats.addItems([
+            "v2rayN / v2rayNG · 通用节点链接", "通用 Base64 列表", *[name for name, _ in VERIFIED_FORMATS[2:]],
+        ])
         self.formats.setCurrentIndex(preferred if 0 <= preferred < len(VERIFIED_FORMATS) else 0)
         layout.addWidget(self.formats)
         self.summary = label("")
@@ -42,9 +123,10 @@ class VerifiedExportDialog(QDialog):
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.button(QDialogButtonBox.StandardButton.Close).setText("关闭")
         buttons.rejected.connect(self.reject)
-        self.copy = buttons.addButton("复制", QDialogButtonBox.ButtonRole.ActionRole)
+        self.copy = buttons.addButton("复制内容", QDialogButtonBox.ButtonRole.ActionRole)
         self.copy.clicked.connect(self._copy)
         self.save = buttons.addButton("保存文件", QDialogButtonBox.ButtonRole.ActionRole)
+        self.save.setProperty("role", "primary")
         self.save.clicked.connect(self._save)
         layout.addWidget(buttons)
         self.formats.currentIndexChanged.connect(self._update)

@@ -9,6 +9,7 @@ from importlib.metadata import distribution
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from font_assets import install_font_assets
 from xray import install_core
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,6 +25,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("target", choices=("windows-x64", "macos-arm64", "macos-x64", "linux-x64"))
     parser.add_argument("--xray-archive", type=Path)
+    parser.add_argument("--font-assets", type=Path)
     args = parser.parse_args()
     target = args.target
     os_name = {"Windows": "windows", "Darwin": "macos", "Linux": "linux"}[platform.system()]
@@ -59,6 +61,7 @@ def main():
 
         package_licenses = archive_root / "licenses"
         shutil.copytree(LICENCES, package_licenses)
+        install_font_assets(executable.parent / "node-route-font", package_licenses, args.font_assets)
         core = install_core(target, args.xray_archive or build / "xray.zip", executable.parent, package_licenses)
         subprocess.run([str(core), "version"], check=True, timeout=15, capture_output=True)
         subprocess.run(

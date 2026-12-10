@@ -123,3 +123,19 @@ proxies:
             with self.assertRaises(ValueError):
                 fetch_subscription("https://source.example.invalid/", Event())
             connection.assert_called_once()
+
+    def test_dashboard_queries_limit_counts_and_filters_to_current_round(self):
+        with TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "nodes.db")
+            store.add_nodes("owner/repo", [(key, URI, "vless", "example.invalid", 443)
+                                           for key in ("old", "passed", "timeout", "pending")])
+            store.record_entry_checks(["old", "passed"], ProbeResult("reachable", 15))
+            store.record_verification("old", ProbeResult("passed", 22))
+            store.record_verification("passed", ProbeResult("passed", 31))
+            store.record_entry_checks(["timeout"], ProbeResult("timeout"))
+            scope = ["passed", "timeout", "pending"]
+            self.assertEqual(store.dashboard_counts(scope), (3, 2, 1, 1, 1))
+            self.assertEqual(store.dashboard_counts([]), (0, 0, 0, 0, 0))
+            self.assertEqual([row[0] for row in store.entry_overview(fingerprints=scope, result_filter="entry")], ["passed"])
+            self.assertEqual([row[0] for row in store.entry_overview(fingerprints=scope, result_filter="failed")], ["timeout"])
+            self.assertEqual([row[0] for row in store.entry_candidates(scope, pending_only=True)], ["pending"])
