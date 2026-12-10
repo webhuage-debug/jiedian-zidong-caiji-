@@ -5,7 +5,7 @@ from collections import Counter
 from dataclasses import asdict
 from datetime import datetime
 
-from PySide6.QtCore import QIODevice, QSaveFile, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QIODevice, QSaveFile, QSignalBlocker, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -26,6 +26,9 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -108,6 +111,13 @@ def node_columns(node):
     _, protocol, host, port, repository, status, latency, *_ = node
     delay = f"{latency} ms" if latency is not None else "—"
     return entry_address(host, port), protocol, repository, delay, STATUS_LABELS.get(status, "待检测")
+
+
+class NodeCheckboxDelegate(QStyledItemDelegate):
+    def paint(self, painter, option, index):
+        checkbox = QStyleOptionViewItem(option)
+        checkbox.state &= ~QStyle.StateFlag.State_HasFocus
+        super().paint(painter, checkbox, index)
 
 
 class MainWindow(QMainWindow):
@@ -314,13 +324,15 @@ class MainWindow(QMainWindow):
 
     def _nodes(self):
         layout = self._page(self.NODES, "勾选真连通过的节点，按你使用的客户端导出。")
-        self.node_table = table(("勾选", "节点入口", "协议", "来源", "入口延迟", "入口状态", "真连结果"), "nodesTable")
+        self.node_table = table(("全选", "节点入口", "协议", "来源", "入口延迟", "入口状态", "真连结果"), "nodesTable")
         self.node_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.node_table.setItemDelegateForColumn(0, NodeCheckboxDelegate(self.node_table))
         self.checked_nodes = set()
         self.latency_descending = None
         self.protocol_descending = None
         header = self.node_table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        self._resize_node_checkbox_column()
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         header.setSectionsClickable(True)
         header.setSortIndicatorShown(False)
@@ -499,6 +511,7 @@ class MainWindow(QMainWindow):
         size = 17 if index else 15
         self.store.set_setting("font_size", str(size))
         apply_appearance(size)
+        self._resize_node_checkbox_column()
         for widget in (self.node_table, self.source_table, self.ip_table, self.history_table):
             widget.verticalHeader().setDefaultSectionSize(40 if index else 36)
 
@@ -960,9 +973,35 @@ class MainWindow(QMainWindow):
         checkboxes = (self.node_table.item(index, 0) for index in range(self.node_table.rowCount()))
         return [item.data(Qt.ItemDataRole.UserRole) for item in checkboxes if item.checkState() == Qt.CheckState.Checked]
 
+    def _resize_node_checkbox_column(self):
+        header = self.node_table.horizontalHeader()
+        header.resizeSection(0, header.fontMetrics().horizontalAdvance("取消全选") + 24)
+
+    def _toggle_visible_node_checks(self):
+        count = self.node_table.rowCount()
+        if not count:
+            return
+        checked = len(self._checked_fingerprints()) != count
+        check_state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+        with QSignalBlocker(self.node_table):
+            for row_index in range(count):
+                self.node_table.item(row_index, 0).setCheckState(check_state)
+        fingerprints = {self.node_table.item(row_index, 0).data(Qt.ItemDataRole.UserRole) for row_index in range(count)}
+        if checked:
+            self.checked_nodes.update(fingerprints)
+        else:
+            self.checked_nodes.difference_update(fingerprints)
+        self._update_entry_actions()
+
     def _update_entry_actions(self):
         idle = not self._task_running()
         selected = self._checked_fingerprints()
+        all_checked = bool(selected) and len(selected) == self.node_table.rowCount()
+        checkbox_header = self.node_table.horizontalHeaderItem(0)
+        checkbox_header.setText("取消全选" if all_checked else "全选")
+        checkbox_header.setToolTip(
+            "取消勾选当前列表中的所有节点" if all_checked else "勾选当前列表中的所有节点"
+        )
         self.test_pending.setEnabled(idle and self.store.pending_entry_count() > 0)
         self.test_selected.setEnabled(idle and bool(selected))
         self.verify_nodes.setEnabled(idle and self.node_table.rowCount() > 0)
@@ -1276,7 +1315,9 @@ class MainWindow(QMainWindow):
         self._refresh_node_table()
 
     def _sort_entry_latency(self, column):
-        if column == self.ENTRY_LATENCY_COLUMN:
+        if column == 0:
+            self._toggle_visible_node_checks()
+        elif column == self.ENTRY_LATENCY_COLUMN:
             self.latency_descending = self.latency_descending is False
             self.protocol_descending = None
             self._refresh_node_table()
