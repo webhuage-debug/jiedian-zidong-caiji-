@@ -1,9 +1,14 @@
+from dataclasses import replace
+
 from PySide6.QtCore import QIODevice, QSaveFile
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QSpinBox,
     QComboBox,
     QFileDialog,
     QGridLayout,
@@ -16,6 +21,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from .cf_ip import HTTPS_PORTS
 from .collection import normalize_source
 from .demo import FORMATS
 from .verified_export import VERIFIED_FORMATS, render_verified
@@ -26,6 +32,52 @@ def label(text, style="subtle"):
     result.setObjectName(style)
     result.setWordWrap(True)
     return result
+
+
+class SpeedOptionsDialog(QDialog):
+    def __init__(self, plan, parent):
+        super().__init__(parent)
+        self.setWindowTitle(f"{plan.name} · 测速设置")
+        self.setMinimumWidth(370)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.inputs = {}
+        for key, title, low, high, unit in (
+            ("min_speed", "最低下载速度", 0.1, 1000, " MB/s"),
+            ("max_latency", "最高 TCP 延迟", 1, 3000, " ms"),
+            ("max_failure", "最高 TCP 失败率", 0, 99, "%"),
+            ("target", "目标数量", 1, 100, " 个"),
+            ("budget_mb", "下载样本上限", 2, 4096, " MB"),
+            ("minutes", "最长测试时间", 1, 60, " 分钟"),
+        ):
+            if key == "min_speed":
+                control = QDoubleSpinBox()
+                control.setDecimals(1)
+                control.setSingleStep(0.5)
+            else:
+                control = QSpinBox()
+            control.setRange(low, high)
+            control.setValue(getattr(plan, key))
+            control.setSuffix(unit)
+            form.addRow(title, control)
+            self.inputs[key] = control
+        port = QComboBox()
+        port.addItems([str(p) for p in sorted(HTTPS_PORTS)])
+        port.setCurrentText(str(plan.port))
+        form.addRow("HTTPS 端口", port)
+        layout.addLayout(form)
+        layout.addWidget(label("下载样本上限不含连接和协议开销。非标准端口可能不支持测速。"))
+        buttons = QDialogButtonBox()
+        buttons.addButton("保存", QDialogButtonBox.ButtonRole.AcceptRole).setProperty("role", "primary")
+        buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.port = port
+
+    def updated(self, plan):
+        return replace(plan, port=int(self.port.currentText()),
+                       **{key: widget.value() for key, widget in self.inputs.items()})
 
 
 class SourceDialog(QDialog):

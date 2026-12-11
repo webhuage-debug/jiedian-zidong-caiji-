@@ -39,10 +39,10 @@ from . import __version__
 from .appearance import LARGE_TEXT_SIZE, STANDARD_TEXT_SIZE, app_icon, apply_appearance, navigation_icon, saved_text_size
 from .collection import MAX_FILE_BYTES, parse_nodes
 from .cf_ip import (
-    BoardResult, CfComparison, CfIpTest, DEFAULT_ADDRESSES, IpResult,
+    BoardResult, CfComparison, CfIpTest, PLANS, IpResult, TestPlan, random_candidates,
     MAX_CANDIDATES, SAMPLES, SPEED_HOST, compare_verdict, parse_board, parse_candidates, sort_candidates,
 )
-from .dialogs import SourceDialog, VerifiedExportDialog, label
+from .dialogs import SourceDialog, SpeedOptionsDialog, VerifiedExportDialog, label
 from .entry_test import STATUS_LABELS, proxy_sources, verification_ready
 from .tasks import CloudflareWorker, CollectionWorker, EntryTestWorker, ProtocolTestWorker, UpdateWorker
 from .updates import RELEASES_PAGE, version_tuple
@@ -373,33 +373,44 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.node_table, 1)
 
     def _ip(self):
-        layout = self._page(self.CLOUDFLARE, "测试 Cloudflare IP，或选一个 IP 与节点原入口做对照复测。")
+        layout = self._page(self.CLOUDFLARE, "先筛选稳定入口，再按本机下载速度排名。勾选一个达标 IP 可与原节点对照复测。")
         self.cf_results = {
             row["address"]: IpResult(**row)
             for row in json.loads(self.store.setting("cf_ip_results", "[]"))
         }
-        self.cf_candidates = json.loads(self.store.setting("cf_ip_candidates", json.dumps(DEFAULT_ADDRESSES)))
+        self.cf_candidates = json.loads(self.store.setting("cf_ip_candidates", json.dumps(list(self.cf_results))))
+        self.cf_auto = {r["address"]: IpResult(**r)
+                        for r in json.loads(self.store.setting("cf_auto_results", "[]"))}
+        self.cf_summary = self.store.setting("cf_auto_summary", "")
         self.cf_board = {
             row["address"]: BoardResult(**row)
             for row in json.loads(self.store.setting("cf_ip_board", "[]"))
         }
-        self.cf_selected = {"本机实测": set(), "线路榜单": set()}
-        self.cf_sort = "latency"
-        self.cf_descending = False
+        self.cf_selected = {"自动优选": set(), "线路榜单": set(), "手动导入": set()}
+        self.cf_sort = "speed"
+        self.cf_descending = True
+        self.cf_page = 0
         self.cf_view = QComboBox()
-        self.cf_view.addItems(("本机实测", "线路榜单"))
+        self.cf_view.addItems(list(self.cf_selected))
         self.cf_view.setAccessibleName("结果来源")
         self.cf_view.currentTextChanged.connect(self._cf_view_changed)
         self.cf_filter = QComboBox()
         self.cf_filter.setAccessibleName("线路或地址类型")
-        self.cf_filter.currentTextChanged.connect(self._refresh_cf_table)
-        layout.addLayout(row(self.cf_view, self.cf_filter))
+        self.cf_filter.currentTextChanged.connect(self._first_cf_page)
+        self.cf_mode = QComboBox()
+        self.cf_mode.setAccessibleName("优选模式")
+        self.cf_mode.addItems([p.name for p in PLANS])
+        self.cf_mode.setCurrentIndex(1)
+        self.cf_mode.currentIndexChanged.connect(self._refresh_cf_table)
+        self.cf_options = button("测速设置", self._edit_cf_plan)
+        layout.addLayout(row(self.cf_view, self.cf_filter, self.cf_mode, self.cf_options))
 
         self.ip_table = table(
             ("勾选", "排名", "优选 IP", "线路", "机房", "TCP 延迟", "TCP 失败率", "下载速度", "状态", "测试时间"),
             "ipTable"
         )
         header = self.ip_table.horizontalHeader()
+        header.setMinimumSectionSize(36)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         header.setStretchLastSection(True)
@@ -407,18 +418,26 @@ class MainWindow(QMainWindow):
         header.sectionClicked.connect(self._sort_cf_table)
         self.ip_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.ip_table.itemChanged.connect(self._cf_check_changed)
-        self.test_ips_button = button("开始本机测速", self.test_ips, True, "testIps")
+        self.ip_table.setItemDelegateForColumn(0, NodeCheckboxDelegate(self.ip_table))
+        self.test_ips_button = button("开始优选", self.test_ips, True, "testIps")
         self.cf_stop = button("停止", self._cancel_cf)
         self.cf_import = button("导入 IP 或网段", self._import_cf)
         self.cf_enqueue = button("加入本机待测", self._queue_cf)
         self.cf_copy = button("复制勾选 IP", self._copy_cf)
         self.cf_save = button("导出 CSV", self._save_cf)
-        self.apply_ip = button("套用到节点并复测", self._apply_ip, name="applyIp")
+        self.apply_ip = button("套用并复测", self._apply_ip, name="applyIp")
         layout.addLayout(row(self.test_ips_button, self.cf_stop, self.cf_import, self.cf_enqueue))
         layout.addLayout(row(self.apply_ip, self.cf_copy, self.cf_save))
         self.ip_help = label("")
         layout.addWidget(self.ip_help)
+        self.cf_progress = QProgressBar()
+        self.cf_progress.hide()
+        layout.addWidget(self.cf_progress)
         layout.addWidget(self.ip_table, 1)
+        self.cf_prev = button("上一页", lambda: self._move_cf_page(-1))
+        self.cf_next = button("下一页", lambda: self._move_cf_page(1))
+        self.cf_page_label = label("")
+        layout.addLayout(row(self.cf_prev, self.cf_page_label, self.cf_next))
         self.comparison, content = panel()
         self.comparison_title = label("", "sectionTitle")
         self.comparison_result = label("")
@@ -540,8 +559,7 @@ class MainWindow(QMainWindow):
         toolbar = QHBoxLayout()
         self.status = label("就绪 · 本地采集", "taskStatus")
         self.status.setWordWrap(False)
-        toolbar.addWidget(self.status)
-        toolbar.addStretch()
+        toolbar.addWidget(self.status, 1)
         self.log_toggle = QPushButton("展开运行日志")
         self.log_toggle.setObjectName("logToggle")
         self.log_toggle.setCheckable(True)
@@ -1386,6 +1404,29 @@ class MainWindow(QMainWindow):
             self.node_table.blockSignals(False)
         self._update_entry_actions()
 
+    def _cf_plan(self):
+        preset = PLANS[self.cf_mode.currentIndex()]
+        try:
+            return TestPlan(**json.loads(self.store.setting("cf_plan_" + preset.name, "{}")))
+        except (TypeError, ValueError):
+            return preset
+
+    def _edit_cf_plan(self):
+        plan = self._cf_plan()
+        dialog = SpeedOptionsDialog(plan, self)
+        if dialog.exec():
+            self.store.set_setting("cf_plan_" + plan.name, json.dumps(asdict(dialog.updated(plan))))
+            self._refresh_cf_table()
+        dialog.deleteLater()
+
+    def _first_cf_page(self):
+        self.cf_page = 0
+        self._refresh_cf_table()
+
+    def _move_cf_page(self, delta):
+        self.cf_page += delta
+        self._refresh_cf_table()
+
     def _cf_view_changed(self):
         board = self.cf_view.currentIndex() == 1
         self.cf_filter.blockSignals(True)
@@ -1394,10 +1435,13 @@ class MainWindow(QMainWindow):
             ("全部", "电信", "联通", "移动", "多线", "IPv6") if board else ("全部", "IPv4", "IPv6")
         )
         self.cf_filter.blockSignals(False)
-        self._refresh_cf_table()
+        self.cf_filter.setVisible(self.cf_view.currentIndex() != 0)
+        self._first_cf_page()
 
     def _visible_cf(self):
         current = self.cf_filter.currentText()
+        if self.cf_view.currentIndex() == 0:
+            return list(self.cf_auto)
         if self.cf_view.currentIndex() == 1:
             return [address for address, row in self.cf_board.items() if current == "全部" or row.line == current]
         return [
@@ -1424,7 +1468,7 @@ class MainWindow(QMainWindow):
     def _cf_fields(result):
         return (
             result.colo or "—", f"{result.latency} ms" if result.latency is not None else "—",
-            f"{result.failed / SAMPLES:.0%}" if result.failed is not None else "—",
+            f"{result.failure_rate:.0%}" if result.failed is not None else "—",
             f"{result.speed:.2f} MB/s" if result.speed is not None else "—",
             result.status, result.checked_at.replace("T", " ")[:19] or "—",
         )
@@ -1445,13 +1489,29 @@ class MainWindow(QMainWindow):
         key = keys[column]
         self.cf_descending = not self.cf_descending if self.cf_sort == key else key == "speed"
         self.cf_sort = key
-        self._refresh_cf_table()
+        self._first_cf_page()
 
     def _refresh_cf_table(self):
         board = self.cf_view.currentIndex() == 1
-        source = self.cf_board if board else self.cf_results
+        auto = self.cf_view.currentIndex() == 0
+        source = self.cf_board if board else self.cf_auto if auto else self.cf_results
         results = [source.get(address, IpResult(address)) for address in self._visible_cf()]
-        ranked = sort_candidates(results, self.cf_sort, self.cf_descending)
+        key = "failure_rate" if not board and self.cf_sort == "failed" else self.cf_sort
+        ranked = sort_candidates(results, key, self.cf_descending)
+        ranks = {r.address: i for i, r in enumerate(sorted(
+            (r for r in results if not board and r.qualified),
+            key=lambda r: (-r.speed, r.failure_rate, r.latency)), 1)}
+        if not board and key == "speed" and self.cf_descending:
+            ranked.sort(key=lambda r: ranks.get(r.address, len(ranks) + 1))
+        pages = max(1, (len(ranked) + 99) // 100)
+        self.cf_page = min(max(0, self.cf_page), pages - 1)
+        offset = self.cf_page * 100
+        ranked = ranked[offset:offset + 100]
+        for control in (self.cf_prev, self.cf_next, self.cf_page_label):
+            control.setVisible(pages > 1)
+        self.cf_prev.setEnabled(self.cf_page > 0)
+        self.cf_next.setEnabled(self.cf_page + 1 < pages)
+        self.cf_page_label.setText(f"{self.cf_page + 1} / {pages}")
         selected = self.cf_selected[self.cf_view.currentText()]
         header = self.ip_table.horizontalHeader()
         column = {"latency": 5, "failed": 6, "speed": 7}[self.cf_sort]
@@ -1462,10 +1522,11 @@ class MainWindow(QMainWindow):
         self.ip_table.horizontalHeaderItem(6).setText("来源丢包率" if board else "TCP 失败率")
         self.ip_table.horizontalHeaderItem(9).setText("来源更新时间" if board else "本机测试时间")
         self.ip_table.setColumnHidden(3, not board)
+        self.ip_table.setColumnHidden(9, not board)
         self.ip_table.blockSignals(True)
         try:
             fill_table(self.ip_table, [
-                ("", rank if result.latency is not None else "—", result.address,
+                ("", offset + rank if board else ranks.get(result.address, "—"), result.address,
                  result.line if board else "—", *(self._board_fields(result) if board else self._cf_fields(result)))
                 for rank, result in enumerate(ranked, 1)
             ])
@@ -1473,22 +1534,39 @@ class MainWindow(QMainWindow):
                 item = self.ip_table.item(index, 0)
                 item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable)
                 item.setData(Qt.ItemDataRole.UserRole, result.address)
+                if not board:
+                    tip = f"端口 {result.port}"
+                    if result.checked_at:
+                        tip += f" · TCP 测试 {result.attempts} 次 · {self._cf_fields(result)[-1]}"
+                    self.ip_table.item(index, 8).setToolTip(tip)
+                    self.ip_table.item(index, 2).setToolTip(tip)
+                    if result.qualified:
+                        self.ip_table.item(index, 8).setForeground(QColor("#14664c"))
                 item.setCheckState(Qt.CheckState.Checked if result.address in selected else Qt.CheckState.Unchecked)
         finally:
             self.ip_table.blockSignals(False)
         if board:
             self.ip_help.setText("显示导入的参考指标。勾选 IP 后加入本机待测。")
+        elif auto:
+            plan = self._cf_plan()
+            summary = ("上轮 · " + self.cf_summary) if self.cf_summary else "点击开始优选，自动筛选当前网络下的高速 IP。"
+            self.ip_help.setText(f"随机抽取 {plan.pool_size:,} 个 IPv4 · 最低 {plan.min_speed:g} MB/s · 目标 {plan.target} 个\n{summary}")
         else:
-            measured = sum(result.failed is not None for result in ranked)
-            self.ip_help.setText(f"当前 {len(ranked)} 条候选，已测 {measured} 条。TCP 失败率按 3 次 TCP 连接计算。")
+            self.ip_help.setText(f"共 {len(results)} 个候选 · {len(ranks)} 个达标。勾选后只测所选 IP。")
         self._update_ip_actions()
 
     def _update_ip_actions(self):
         idle = not self._task_running()
         board = self.cf_view.currentIndex() == 1
+        auto = self.cf_view.currentIndex() == 0
         selected = self._selected_cf()
+        for control in (self.cf_options, self.cf_mode, self.apply_ip, self.cf_save):
+            control.setVisible(not board)
+        self.cf_options.setEnabled(idle)
+        self.cf_mode.setEnabled(idle)
+        self.test_ips_button.setText("开始优选" if auto else "测试所选" if selected else "测试全部")
         self.test_ips_button.setVisible(not board)
-        self.test_ips_button.setEnabled(idle and bool(self._visible_cf()))
+        self.test_ips_button.setEnabled(idle and (auto or bool(self._visible_cf())))
         self.cf_stop.setEnabled(self.cf_worker is not None)
         self.cf_import.setEnabled(idle)
         self.cf_view.setEnabled(idle)
@@ -1496,9 +1574,9 @@ class MainWindow(QMainWindow):
         self.cf_enqueue.setEnabled(idle and bool(selected))
         self.cf_copy.setEnabled(bool(selected))
         self.cf_save.setEnabled(not board and bool(selected))
-        self.apply_ip.setVisible(not board)
-        self.apply_ip.setEnabled(idle and len(selected) == 1 and selected[0] in self.cf_results
-                                 and self.cf_results[selected[0]].status == "HTTPS 通过")
+        source = self.cf_auto if auto else self.cf_results
+        self.apply_ip.setEnabled(idle and not board and len(selected) == 1 and selected[0] in source
+                                 and source[selected[0]].qualified)
 
     def _import_cf(self):
         if self._task_running():
@@ -1530,7 +1608,10 @@ class MainWindow(QMainWindow):
             self.store.set_setting("cf_ip_board", json.dumps([asdict(row) for row in self.cf_board.values()], ensure_ascii=False))
         else:
             self._add_cf_candidates(addresses)
-        self._refresh_cf_table()
+            self.cf_view.setCurrentIndex(2)
+            self.cf_filter.setCurrentIndex(0)
+            self.cf_selected["手动导入"] = set(addresses)
+        self._first_cf_page()
         note = f"读取 {len(addresses)} 条候选，跳过 {skipped} 个错误或非 Cloudflare 项目。"
         if capped or (not board and len(self.cf_candidates) == MAX_CANDIDATES):
             note += f"本机单轮最多测试 {MAX_CANDIDATES} 条。"
@@ -1546,8 +1627,10 @@ class MainWindow(QMainWindow):
         self.store.set_setting("cf_ip_results", json.dumps([asdict(row) for row in self.cf_results.values()], ensure_ascii=False))
 
     def _queue_cf(self):
-        self._add_cf_candidates(self._selected_cf())
-        self.cf_view.setCurrentIndex(0)
+        selected = self._selected_cf()
+        self._add_cf_candidates(selected)
+        self.cf_selected["手动导入"] = set(selected)
+        self.cf_view.setCurrentIndex(2)
         self.status.setText("已加入本机候选，可开始测速。")
 
     def _copy_cf(self):
@@ -1560,9 +1643,11 @@ class MainWindow(QMainWindow):
             return
         buffer = io.StringIO()
         output = csv.writer(buffer)
-        output.writerow(("IP", "机房", "TCP 延迟", "TCP 失败率", "下载速度", "状态", "测试时间"))
+        source = self.cf_auto if self.cf_view.currentIndex() == 0 else self.cf_results
+        output.writerow(("IP", "端口", "机房", "TCP 延迟", "TCP 失败率", "下载速度", "状态", "测试时间"))
         for address in self._selected_cf():
-            output.writerow((address, *self._cf_fields(self.cf_results.get(address, IpResult(address)))))
+            result = source.get(address, IpResult(address))
+            output.writerow((address, result.port, *self._cf_fields(result)))
         data = buffer.getvalue().encode("utf-8-sig")
         target = QSaveFile(path)
         if not target.open(QIODevice.OpenModeFlag.WriteOnly) or target.write(data) != len(data) or not target.commit():
@@ -1571,18 +1656,28 @@ class MainWindow(QMainWindow):
         self.status.setText("已导出本机测速结果。")
 
     def test_ips(self):
-        if self._task_running():
+        if self._task_running() or self.cf_view.currentIndex() == 1:
             return
-        addresses = self._selected_cf() or self._visible_cf()
+        auto = self.cf_view.currentIndex() == 0
+        plan = self._cf_plan()
+        addresses = random_candidates(plan) if auto else self._selected_cf() or self._visible_cf()
         if not addresses:
             return
         sources = proxy_sources()
-        notice = f"本机将测试 {len(addresses)} 条候选，下载样本来自 {SPEED_HOST}，总量最多 5 MB。"
+        notice = (f"{plan.name} · {len(addresses):,} 个候选 · 端口 {plan.port}\n"
+                  f"每个地址最多连接 {plan.attempts} 次。下载速度至少 {plan.min_speed:g} MB/s，"
+                  f"目标 {plan.target} 个。{'达标后再测一次，取较低速度。' if plan.repeat else ''}\n"
+                  f"从 {SPEED_HOST} 下载样本，最多 {plan.budget_mb} MB（另有网络开销）。"
+                  f"最多运行约 {plan.minutes} 分钟，可随时停止。")
         if sources:
             notice += "\n检测到代理配置，TUN 或 VPN 可能影响结果。"
         if not self._confirm_cf("开始本机测速", notice):
             return
-        self._start_cf_worker(CfIpTest(addresses), "Cloudflare 本机测速", f"{len(addresses)} 条候选")
+        self.cf_progress.setRange(0, len(addresses))
+        self.cf_progress.setValue(0)
+        self.cf_progress.show()
+        self._start_cf_worker(CfIpTest(addresses, plan=plan), "Cloudflare 本机测速",
+                              f"{plan.name} · {len(addresses)} 条候选 · 最低 {plan.min_speed:g} MB/s")
 
     def _confirm_cf(self, title, text):
         return QMessageBox.question(
@@ -1605,20 +1700,40 @@ class MainWindow(QMainWindow):
         if self.cf_worker is not None:
             self.cf_worker.cancel()
             self.cf_stop.setEnabled(False)
+            self.status.setText("正在停止优选，请稍候。")
 
     def _cf_progress(self, phase, done, total):
+        if not self.cf_stop.isEnabled():
+            return
         self.status.setText(f"{phase} · {done} / {total}")
+        self.cf_progress.setRange(0, total)
+        self.cf_progress.setValue(done)
 
     def _cf_outcome(self, state):
         task = self.cf_worker.task
         if isinstance(task, CfIpTest):
             name = "Cloudflare 本机测速"
-            self.cf_results.update(task.results)
-            self._save_cf_results()
-            self._refresh_cf_table()
-            passed = sum(row.status == "HTTPS 通过" for row in task.results.values())
-            detail = f"{name}{state} · 已测 {len(task.results)} 条，HTTPS 通过 {passed} 条"
-            lines = [f"{row.address} · {row.status}" for row in task.results.values()]
+            self.cf_progress.hide()
+            summary = (f"初筛 {len(task.results):,} 个，下载测试 {task.downloaded} 个，"
+                       f"达标 {task.passed} 个 · {task.reason or state}")
+            if self.cf_view.currentIndex() == 0 and state != "已完成" and not task.passed:
+                summary += "，保留上轮结果"
+            elif self.cf_view.currentIndex() == 0:
+                self.cf_auto = {a: r for a, r in task.results.items()
+                                if r.status not in ("入口不可达", "延迟过高", "连接不稳定", "初筛通过")}
+                self.cf_selected["自动优选"].clear()
+                self.cf_summary = summary
+                self.store.set_setting("cf_auto_summary", summary)
+                self.store.set_setting("cf_auto_results", json.dumps([asdict(r) for r in self.cf_auto.values()]))
+            else:
+                self.cf_results.update(task.results)
+                self._save_cf_results()
+            self.cf_sort, self.cf_descending = "speed", True
+            self._first_cf_page()
+            detail = f"{name}{state} · {summary}"
+            lines = [f"下载样本 {task.used_bytes / 1_000_000:.2f} MB"]
+            lines.extend(f"{key} · {count} 个" for key, count in Counter(
+                row.status for row in task.results.values()).items())
         else:
             name = "入口优选复测"
             detail, lines = self._render_cf_comparison(task, state)

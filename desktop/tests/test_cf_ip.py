@@ -1,8 +1,13 @@
+import random
 import unittest
 from dataclasses import replace
+from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
-from desktop.node_route.cf_ip import CfIpTest, IpResult, compare_verdict, optimized_uri, parse_board, parse_candidates
+from desktop.node_route.cf_ip import (
+    MB, PLANS, CfIpTest, IpResult, cloudflare_address, compare_verdict, optimized_uri,
+    parse_board, parse_candidates, random_candidates,
+)
 from desktop.node_route.entry_test import ProbeResult
 
 
@@ -31,8 +36,64 @@ class CloudflareIpTests(unittest.TestCase):
             download=lambda row, _: replace(row, status="HTTPS 通过", speed=2.0),
         )
         self.assertEqual(task.run(lambda *_: None), "已完成")
-        self.assertEqual(sum(row.status == "HTTPS 通过" for row in task.results.values()), 5)
+        self.assertEqual(sum(row.qualified for row in task.results.values()), 5)
         self.assertIsNone(task.results["104.16.1.6"].speed)
+
+    def test_random_sampling_covers_subnets_without_duplicates(self):
+        for plan, size in zip(PLANS, (1000, 5956, 11912)):
+            addresses = random_candidates(plan, random.Random(100))
+            self.assertEqual(len(addresses), size)
+            self.assertEqual(len(set(addresses)), size)
+            self.assertEqual(len({ip.rsplit(".", 1)[0] for ip in addresses}), min(size, 5956))
+            self.assertTrue(all(cloudflare_address(ip) for ip in addresses))
+        self.assertEqual(len(parse_candidates("104.16.0.0/16")[0]), 256)
+
+    def test_slow_or_unstable_ips_do_not_exhaust_the_target(self):
+        speeds = iter([0.5] * 5 + [10, 0.1, 6, 4])
+        task = CfIpTest(
+            [f"104.16.1.{i}" for i in range(1, 12)],
+            tcp=lambda a, _: IpResult(a, int(a.split(".")[-1]), int(a.endswith(".1"))),
+            download=lambda r, _: replace(r, status="HTTPS 通过", speed=next(speeds)),
+            plan=replace(PLANS[1], target=1),
+        )
+        self.assertEqual(task.run(lambda *_: None), "已完成")
+        self.assertEqual((task.passed, task.downloaded), (1, 7))
+        self.assertEqual(task.results["104.16.1.1"].status, "连接不稳定")
+        self.assertEqual(task.results["104.16.1.7"].status, "复测未达标")
+        self.assertEqual(task.results["104.16.1.8"].speed, 4)
+        self.assertIsNone(task.results["104.16.1.9"].speed)
+
+    @patch("desktop.node_route.cf_ip.EdgeConnection")
+    def test_budget_cannot_promote_an_unconfirmed_ip(self, connection):
+        response = connection.return_value.getresponse.return_value.__enter__.return_value
+        response.status = 200
+        response.getheader.side_effect = lambda name, default: default
+        response.read1.side_effect = lambda length: bytes(length)
+        task = CfIpTest(["104.16.1.2", "104.16.1.3"], tcp=lambda a, _: IpResult(a, 30, 0),
+                        plan=replace(PLANS[1], budget_mb=2))
+        task.run(lambda *_: None)
+        self.assertEqual((task.passed, task.downloaded, task.used_bytes), (0, 1, 2 * MB))
+        self.assertEqual(task.reason, "剩余流量不足")
+        self.assertEqual(connection.call_count, 1)
+
+    def test_cancel_stops_screening_and_skips_downloads(self):
+        download = MagicMock()
+        task = CfIpTest(random_candidates(PLANS[1]), tcp=lambda a, _: IpResult(a, 20, 0),
+                        download=download, plan=PLANS[1])
+        self.assertEqual(task.run(lambda *_: task.cancel()), "已停止")
+        self.assertLessEqual(len(task.results), 32)
+        download.assert_not_called()
+
+    def test_failed_threshold_never_falls_back_to_low_speed(self):
+        task = CfIpTest(["104.16.1.1"], tcp=lambda a, _: IpResult(a, 50, 0),
+                        download=lambda r, _: replace(r, status="HTTPS 通过", speed=.78))
+        task.run(lambda *_: None)
+        self.assertEqual(task.passed, 0)
+        self.assertFalse(task.results["104.16.1.1"].qualified)
+
+    def test_non_cloudflare_addresses_rejected_before_testing(self):
+        with self.assertRaises(ValueError):
+            CfIpTest(["127.0.0.1"])
 
     def test_replace_ip_preserves_host_sni_port_path_and_credential(self):
         def resolve(*_, **__):

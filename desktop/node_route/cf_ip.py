@@ -3,10 +3,11 @@ import csv
 import http.client
 import ipaddress
 import json
+import random
 import re
 import socket
 import ssl
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from datetime import datetime
 from statistics import median
@@ -28,12 +29,57 @@ NETWORKS = tuple(map(ipaddress.ip_network, (
     "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32",
     "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
 )))
-MAX_CANDIDATES = 48
+MAX_CANDIDATES = 12000
 SPEED_HOST = "speed.cloudflare.com"
-DOWNLOAD_BYTES = 1_000_000
-DOWNLOAD_LIMIT = 5
+MB = 1_000_000
 SAMPLES = 3
 HTTPS_PORTS = {443, 2053, 2083, 2087, 2096, 8443}
+
+
+@dataclass(frozen=True)
+class TestPlan:
+    name: str
+    pool_size: int
+    attempts: int
+    seconds: int
+    target: int
+    budget_mb: int
+    minutes: int
+    repeat: bool
+    min_speed: float = 2.0
+    max_latency: int = 350
+    max_failure: int = 0
+    port: int = 443
+
+    def __post_init__(self):
+        if not (self.port in HTTPS_PORTS and 0 <= self.max_failure < 100
+                and 0 < self.min_speed <= 1000 and 0 < self.max_latency <= 3000
+                and 1 <= self.target <= 100 and 1 <= self.budget_mb <= 4096
+                and 1 <= self.minutes <= 60 and 1 <= self.attempts <= 10
+                and 1 <= self.seconds <= 15 and 0 < self.pool_size <= MAX_CANDIDATES):
+            raise ValueError("优选参数超出范围")
+
+
+PLANS = (
+    TestPlan("快速优选", 1000, 2, 3, 5, 64, 3, False),
+    TestPlan("标准优选", 5956, 4, 5, 10, 512, 10, True),
+    TestPlan("深度优选", 11912, 6, 10, 20, 1024, 20, True),
+)
+
+
+def random_candidates(plan, rng=None):
+    """One address per IPv4 /24 per pass, without repeating the first pass."""
+    rng = rng or random.SystemRandom()
+    prefixes = [int(net.network_address) + offset for net in NETWORKS if net.version == 4
+                for offset in range(0, net.num_addresses, 256)]
+    rng.shuffle(prefixes)
+    first = [prefix + rng.randint(1, 254) for prefix in prefixes[:plan.pool_size]]
+    extra = []
+    for ip in first[:max(0, plan.pool_size - len(first))]:
+        prefix, host = divmod(ip, 256)
+        other = rng.randint(1, 253)
+        extra.append(prefix * 256 + (other if other < host else other + 1))
+    return [str(ipaddress.IPv4Address(ip)) for ip in first + extra]
 
 
 def cloudflare_address(value):
@@ -46,9 +92,6 @@ def sample(network, count):
         str(network.network_address + (network.num_addresses * index // (count + 1)))
         for index in range(1, count + 1)
     ]
-
-
-DEFAULT_ADDRESSES = tuple(sample(network, 1)[0] for network in NETWORKS)
 
 
 def parse_candidates(text):
@@ -66,8 +109,14 @@ def parse_candidates(text):
         if not any(network.subnet_of(parent) for parent in NETWORKS if network.version == parent.version):
             skipped += 1
             continue
-        count = min(network.num_addresses, 4)
-        addresses.update(dict.fromkeys(sample(network, count)))
+        if network.version == 4 and network.prefixlen <= 24:
+            addresses.update(dict.fromkeys(
+                str(net.network_address + random.randint(1, 254)) for net in network.subnets(new_prefix=24)
+            ))
+        else:
+            addresses.update(dict.fromkeys(sample(network, min(network.num_addresses, 4))))
+        if len(addresses) > MAX_CANDIDATES:
+            break
     return list(addresses)[:MAX_CANDIDATES], skipped, len(addresses) > MAX_CANDIDATES
 
 
@@ -86,6 +135,16 @@ class IpResult:
     speed: float | None = None
     status: str = "待测"
     checked_at: str = ""
+    attempts: int = SAMPLES
+    port: int = 443
+
+    @property
+    def failure_rate(self):
+        return self.failed / self.attempts if self.failed is not None else None
+
+    @property
+    def qualified(self):
+        return self.status == "达标" and self.speed is not None and self.speed > 0
 
 
 @dataclass(frozen=True)
@@ -133,31 +192,33 @@ def parse_board(text, line):
     return list(records.values())[:MAX_CANDIDATES], skipped
 
 
-def probe_entry(address, cancelled):
+def probe_entry(address, cancelled, plan, deadline):
     timings = []
-    for _ in range(SAMPLES):
-        if cancelled.is_set():
+    for attempt in range(1, plan.attempts + 1):
+        if cancelled.is_set() or monotonic() >= deadline:
             return None
         start = monotonic()
         try:
-            with socket.create_connection((address, 443), timeout=1.5):
+            with socket.create_connection((address, plan.port), timeout=1.5):
                 timings.append(max(1, round((monotonic() - start) * 1000)))
         except OSError:
-            continue
+            if (attempt - len(timings)) * 100 > plan.max_failure * plan.attempts:
+                break
     return IpResult(
-        address, int(median(timings)) if timings else None, SAMPLES - len(timings),
+        address, int(median(timings)) if timings else None, attempt - len(timings),
         status="入口可达" if timings else "入口不可达",
+        attempts=attempt, port=plan.port,
         checked_at=datetime.now().astimezone().isoformat(timespec="seconds"),
     )
 
 
 class EdgeConnection(http.client.HTTPSConnection):
-    def __init__(self, address):
-        super().__init__(SPEED_HOST, timeout=5, context=ssl.create_default_context())
+    def __init__(self, address, port):
+        super().__init__(SPEED_HOST, port, timeout=3, context=ssl.create_default_context())
         self.address = address
 
     def connect(self):
-        transport = socket.create_connection((self.address, 443), timeout=self.timeout)
+        transport = socket.create_connection((self.address, self.port), timeout=self.timeout)
         try:
             self.sock = self._context.wrap_socket(transport, server_hostname=SPEED_HOST)
         except BaseException:
@@ -165,32 +226,46 @@ class EdgeConnection(http.client.HTTPSConnection):
             raise
 
 
-def probe_download(result, cancelled):
+class DownloadBudget:
+    """Only the serial download stage consumes this allowance."""
+    def __init__(self, plan, deadline):
+        self.plan = plan
+        self.deadline = deadline
+        self.used = 0
+
+    @property
+    def remaining(self):
+        return self.plan.budget_mb * MB - self.used
+
+
+def probe_download(result, cancelled, budget):
+    plan = budget.plan
+    size = min(budget.remaining, max(12, plan.seconds * 5) * MB)
     connection = None
+    result = replace(result, speed=None, status="下载未完成")
     try:
-        connection = EdgeConnection(result.address)
-        connection.request("GET", f"/__down?bytes={DOWNLOAD_BYTES}", headers={"Accept-Encoding": "identity"})
+        connection = EdgeConnection(result.address, plan.port)
+        connection.request("GET", f"/__down?bytes={size}", headers={"Accept-Encoding": "identity"})
         with connection.getresponse() as response:
-            if response.status != 200:
-                return replace(result, status=f"HTTPS 返回 {response.status}")
-            ray = response.getheader("CF-Ray", "")
-            colo = ray.rsplit("-", 1)[-1].upper()
-            colo = colo if re.fullmatch(r"[A-Z]{3}", colo) else ""
+            if response.status != 200 or response.getheader("Content-Encoding", "identity") != "identity":
+                return replace(result, status=f"下载响应异常 · {response.status}")
+            colo = response.getheader("CF-Ray", "").rsplit("-", 1)[-1].upper()
+            result = replace(result, colo=colo if re.fullmatch("[A-Z]{3}", colo) else "")
             start = monotonic()
             received = 0
-            while received < DOWNLOAD_BYTES:
-                if cancelled.is_set():
+            while received < size and monotonic() - start < plan.seconds:
+                if cancelled.is_set() or monotonic() >= budget.deadline:
                     return result
-                if monotonic() - start > 10:
-                    return replace(result, colo=colo, status="下载超时")
-                chunk = response.read(min(DOWNLOAD_BYTES - received, 32_768))
+                chunk = response.read1(min(65536, size - received))
                 if not chunk:
-                    break
+                    return result
                 received += len(chunk)
-            if received != DOWNLOAD_BYTES:
-                return replace(result, colo=colo, status="下载未完成")
-            speed = received / max(monotonic() - start, 0.001) / 1_000_000
-            return replace(result, colo=colo, speed=round(speed, 2), status="HTTPS 通过")
+                budget.used += len(chunk)
+            elapsed = monotonic() - start
+            if (cancelled.is_set() or monotonic() >= budget.deadline or not received
+                    or (elapsed < 1 and received < 2 * MB)):
+                return result
+            return replace(result, speed=received / max(elapsed, 0.001) / MB, status="HTTPS 通过")
     except (OSError, http.client.HTTPException):
         return replace(result, status="HTTPS 或下载失败")
     finally:
@@ -199,36 +274,108 @@ def probe_download(result, cancelled):
 
 
 class CfIpTest:
-    def __init__(self, addresses, tcp=probe_entry, download=probe_download):
-        self.addresses = list(dict.fromkeys(addresses))[:MAX_CANDIDATES]
-        if not all(cloudflare_address(address) for address in self.addresses):
-            raise ValueError("候选 IP 必须位于 Cloudflare 代理网段。")
+    def __init__(self, addresses, tcp=None, download=None, *, plan=PLANS[0]):
+        self.addresses = list(dict.fromkeys(addresses))
+        if len(self.addresses) > MAX_CANDIDATES or not all(cloudflare_address(a) for a in self.addresses):
+            raise ValueError("候选 IP 必须位于 Cloudflare 代理网段且不超过单轮上限。")
+        self.plan = plan
         self.tcp = tcp
         self.download = download
         self.cancelled = Event()
         self.results = {}
+        self.downloaded = 0
+        self.passed = 0
+        self.used_bytes = 0
+        self.reason = ""
 
     def cancel(self):
         self.cancelled.set()
 
+    def _screen(self, progress, deadline):
+        pending = set()
+        addresses = iter(self.addresses)
+
+        def probe(address):
+            if self.tcp:
+                return self.tcp(address, self.cancelled)
+            return probe_entry(address, self.cancelled, self.plan, deadline)
+
+        with ThreadPoolExecutor(max_workers=32) as pool:
+            last = 0
+            while not self.cancelled.is_set() and monotonic() < deadline:
+                while len(pending) < 32:
+                    address = next(addresses, None)
+                    if address is None:
+                        break
+                    pending.add(pool.submit(probe, address))
+                if not pending:
+                    break
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    row = future.result()
+                    if row is None:
+                        continue
+                    if row.latency is not None:
+                        if row.failure_rate * 100 > self.plan.max_failure:
+                            row = replace(row, status="连接不稳定")
+                        elif row.latency > self.plan.max_latency:
+                            row = replace(row, status="延迟过高")
+                        else:
+                            row = replace(row, status="初筛通过")
+                    self.results[row.address] = row
+                if monotonic() - last > 0.15 or len(self.results) == len(self.addresses):
+                    progress("TCP 初筛", len(self.results), len(self.addresses))
+                    last = monotonic()
+
     def run(self, progress):
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            scheduled = [pool.submit(self.tcp, address, self.cancelled) for address in self.addresses]
-            for future in as_completed(scheduled):
-                result = future.result()
-                if result is not None:
-                    self.results[result.address] = result
-                    progress("入口初筛", len(self.results), len(self.addresses))
-        best = sorted(
-            (row for row in self.results.values() if row.latency is not None),
-            key=lambda row: (row.failed, row.latency),
-        )[:DOWNLOAD_LIMIT]
-        for index, row in enumerate(best, 1):
-            if self.cancelled.is_set():
+        plan = self.plan
+        deadline = monotonic() + 60 * plan.minutes
+        budget = DownloadBudget(plan, deadline)
+        self._screen(progress, deadline)
+        queue = sorted((r for r in self.results.values() if r.status == "初筛通过"),
+                       key=lambda r: (r.failure_rate, r.latency))
+        for row in queue:
+            if self.cancelled.is_set() or monotonic() >= deadline or budget.remaining < 2 * MB:
                 break
-            progress("HTTPS 复测与下载", index, len(best))
-            self.results[row.address] = self.download(row, self.cancelled)
-        return "已停止" if self.cancelled.is_set() else "已完成"
+            self.downloaded += 1
+            speeds = []
+            for phase in (("下载测速", "稳定性复测") if plan.repeat else ("下载测速",)):
+                if self.cancelled.is_set() or monotonic() >= deadline or budget.remaining < 2 * MB:
+                    row = replace(row, status="复测未完成")
+                    break
+                progress(f"{phase} · 第 {self.downloaded} 个 IP · 已达标", self.passed, plan.target)
+                if self.cancelled.is_set():
+                    row = replace(row, status="测试未完成")
+                    break
+                row = (self.download(row, self.cancelled) if self.download
+                       else probe_download(row, self.cancelled, budget))
+                self.used_bytes = budget.used
+                if self.cancelled.is_set() or monotonic() >= deadline:
+                    row = replace(row, status="测试未完成")
+                    break
+                if row.status != "HTTPS 通过" or row.speed is None:
+                    break
+                if row.speed < plan.min_speed:
+                    row = replace(row, status="复测未达标" if speeds else "速度不足")
+                    break
+                speeds.append(row.speed)
+            else:
+                row = replace(row, status="达标", speed=min(speeds))
+                self.passed += 1
+            self.results[row.address] = replace(row, checked_at=datetime.now().astimezone().isoformat(timespec="seconds"))
+            if self.passed >= plan.target:
+                break
+        if self.cancelled.is_set():
+            return "已停止"
+        if self.passed >= plan.target:
+            self.reason = "已达到目标"
+        elif monotonic() >= deadline:
+            self.reason = "达到时间上限"
+        elif budget.remaining < 2 * MB:
+            self.reason = "剩余流量不足"
+        else:
+            self.reason = "候选已测完" if queue else "没有通过初筛的 IP"
+        return "已完成"
 
 
 def optimized_uri(uri, address, resolve=socket.getaddrinfo):
