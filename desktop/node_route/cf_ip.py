@@ -7,6 +7,7 @@ import random
 import re
 import socket
 import ssl
+from collections import defaultdict, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -145,6 +146,34 @@ class IpResult:
     @property
     def qualified(self):
         return self.status == "达标" and self.speed is not None and self.speed > 0
+
+
+def download_queue(results):
+    """Interleave latency bands so a fast handshake cannot take every download slot."""
+    bands = defaultdict(list)
+    for row in results:
+        if row.status == "初筛通过":
+            bands[row.latency // 50].append(row)
+    queues = deque(
+        deque(sorted(bands[key], key=lambda r: (r.failure_rate, r.latency, r.address)))
+        for key in sorted(bands)
+    )
+    while queues:
+        group = queues.popleft()
+        yield group.popleft()
+        if group:
+            queues.append(group)
+
+
+def recommendation_order(results):
+    """Relative cost of one connection and a 4 MB transfer, adjusted for TCP failures."""
+    def cost(row):
+        transfer_ms = 4 * 1000 / row.speed
+        return ((row.latency + transfer_ms) / (1 - row.failure_rate),
+                row.failure_rate, -row.speed, row.latency, row.address)
+
+    return sorted((row for row in results if row.qualified and row.latency is not None
+                   and row.failure_rate is not None and 0 <= row.failure_rate < 1), key=cost)
 
 
 @dataclass(frozen=True)
@@ -332,9 +361,7 @@ class CfIpTest:
         deadline = monotonic() + 60 * plan.minutes
         budget = DownloadBudget(plan, deadline)
         self._screen(progress, deadline)
-        queue = sorted((r for r in self.results.values() if r.status == "初筛通过"),
-                       key=lambda r: (r.failure_rate, r.latency))
-        for row in queue:
+        for row in download_queue(self.results.values()):
             if self.cancelled.is_set() or monotonic() >= deadline or budget.remaining < 2 * MB:
                 break
             self.downloaded += 1
@@ -374,7 +401,7 @@ class CfIpTest:
         elif budget.remaining < 2 * MB:
             self.reason = "剩余流量不足"
         else:
-            self.reason = "候选已测完" if queue else "没有通过初筛的 IP"
+            self.reason = "候选已测完" if self.downloaded else "没有通过初筛的 IP"
         return "已完成"
 
 

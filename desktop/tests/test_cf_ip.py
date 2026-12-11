@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from desktop.node_route.cf_ip import (
     MB, PLANS, CfIpTest, IpResult, cloudflare_address, compare_verdict, optimized_uri,
-    parse_board, parse_candidates, random_candidates,
+    parse_board, parse_candidates, random_candidates, recommendation_order,
 )
 from desktop.node_route.entry_test import ProbeResult
 
@@ -15,6 +15,30 @@ LINK = "vless://7a1c3972-609c-4e05-9fe3-ab67e7aa0001@edge.example.invalid:443?ty
 
 
 class CloudflareIpTests(unittest.TestCase):
+    def test_download_slots_reach_other_latency_bands_before_target(self):
+        delays = [30, 32, 33, 35, 42, 110, 210, 360]
+        addresses = [f"104.16.0.{n}" for n in range(1, len(delays) + 1)]
+        def probe(address, _):
+            return IpResult(address, delays[addresses.index(address)], 0)
+
+        task = CfIpTest(addresses, tcp=probe,
+                        download=lambda r, _: replace(r, status="HTTPS 通过", speed=8 if r.latency == 110 else 2),
+                        plan=replace(PLANS[1], target=3))
+        task.run(lambda *_: None)
+        ranked = recommendation_order(task.results.values())
+        self.assertEqual([r.latency for r in ranked], [110, 30, 210])
+        self.assertEqual(task.downloaded, 3)
+        self.assertEqual(task.results[addresses[-1]].status, "延迟过高")
+
+    def test_recommendation_balances_speed_response_time_and_reliability(self):
+        fast = IpResult("104.16.0.1", 120, 0, speed=8, status="达标")
+        slow = replace(fast, address="104.16.0.2", latency=40, speed=2)
+        distant = replace(fast, address="104.16.0.3", latency=320, speed=9)
+        unstable = replace(fast, address="104.16.0.4", latency=100, failed=1, attempts=4)
+        excluded = replace(fast, address="104.16.0.5", speed=40, status="复测未完成")
+        rows = [slow, distant, unstable, fast, excluded, replace(fast, speed=None)]
+        self.assertEqual(recommendation_order(rows), [fast, distant, unstable, slow])
+
     def test_imports_cidrs_in_bounded_samples_and_rejects_other_ranges(self):
         addresses, rejected, capped = parse_candidates("104.16.1.9 2606:4700::/32 127.0.0.1 0.0.0.0/0")
         self.assertEqual(addresses[0], "104.16.1.9")

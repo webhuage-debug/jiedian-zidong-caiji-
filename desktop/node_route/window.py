@@ -40,7 +40,8 @@ from .appearance import LARGE_TEXT_SIZE, STANDARD_TEXT_SIZE, app_icon, apply_app
 from .collection import MAX_FILE_BYTES, parse_nodes
 from .cf_ip import (
     BoardResult, CfComparison, CfIpTest, PLANS, IpResult, TestPlan, random_candidates,
-    MAX_CANDIDATES, SAMPLES, SPEED_HOST, compare_verdict, parse_board, parse_candidates, sort_candidates,
+    MAX_CANDIDATES, SAMPLES, SPEED_HOST, compare_verdict, parse_board, parse_candidates,
+    recommendation_order, sort_candidates,
 )
 from .dialogs import SourceDialog, SpeedOptionsDialog, VerifiedExportDialog, label
 from .entry_test import STATUS_LABELS, proxy_sources, verification_ready
@@ -373,7 +374,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.node_table, 1)
 
     def _ip(self):
-        layout = self._page(self.CLOUDFLARE, "先筛选稳定入口，再按本机下载速度排名。勾选一个达标 IP 可与原节点对照复测。")
+        layout = self._page(self.CLOUDFLARE, "智能推荐综合下载速度、延迟和连接成功率。勾选一个达标 IP 可与原节点对照复测。")
         self.cf_results = {
             row["address"]: IpResult(**row)
             for row in json.loads(self.store.setting("cf_ip_results", "[]"))
@@ -387,8 +388,8 @@ class MainWindow(QMainWindow):
             for row in json.loads(self.store.setting("cf_ip_board", "[]"))
         }
         self.cf_selected = {"自动优选": set(), "线路榜单": set(), "手动导入": set()}
-        self.cf_sort = "speed"
-        self.cf_descending = True
+        self.cf_sort = "recommend"
+        self.cf_descending = False
         self.cf_page = 0
         self.cf_view = QComboBox()
         self.cf_view.addItems(list(self.cf_selected))
@@ -1429,6 +1430,7 @@ class MainWindow(QMainWindow):
 
     def _cf_view_changed(self):
         board = self.cf_view.currentIndex() == 1
+        self.cf_sort, self.cf_descending = ("speed", True) if board else ("recommend", False)
         self.cf_filter.blockSignals(True)
         self.cf_filter.clear()
         self.cf_filter.addItems(
@@ -1484,6 +1486,8 @@ class MainWindow(QMainWindow):
 
     def _sort_cf_table(self, column):
         keys = {5: "latency", 6: "failed", 7: "speed"}
+        if self.cf_view.currentIndex() != 1:
+            keys[1] = "recommend"
         if column not in keys:
             return
         key = keys[column]
@@ -1497,12 +1501,13 @@ class MainWindow(QMainWindow):
         source = self.cf_board if board else self.cf_auto if auto else self.cf_results
         results = [source.get(address, IpResult(address)) for address in self._visible_cf()]
         key = "failure_rate" if not board and self.cf_sort == "failed" else self.cf_sort
-        ranked = sort_candidates(results, key, self.cf_descending)
-        ranks = {r.address: i for i, r in enumerate(sorted(
-            (r for r in results if not board and r.qualified),
-            key=lambda r: (-r.speed, r.failure_rate, r.latency)), 1)}
-        if not board and key == "speed" and self.cf_descending:
-            ranked.sort(key=lambda r: ranks.get(r.address, len(ranks) + 1))
+        recommended = [] if board else recommendation_order(results)
+        ranks = {r.address: i for i, r in enumerate(recommended, 1)}
+        if key == "recommend":
+            ranked = recommended[::-1] if self.cf_descending else recommended.copy()
+            ranked.extend(sort_candidates([r for r in results if r.address not in ranks], "speed", True))
+        else:
+            ranked = sort_candidates(results, key, self.cf_descending)
         pages = max(1, (len(ranked) + 99) // 100)
         self.cf_page = min(max(0, self.cf_page), pages - 1)
         offset = self.cf_page * 100
@@ -1514,10 +1519,14 @@ class MainWindow(QMainWindow):
         self.cf_page_label.setText(f"{self.cf_page + 1} / {pages}")
         selected = self.cf_selected[self.cf_view.currentText()]
         header = self.ip_table.horizontalHeader()
-        column = {"latency": 5, "failed": 6, "speed": 7}[self.cf_sort]
+        column = {"recommend": 1, "latency": 5, "failed": 6, "speed": 7}[self.cf_sort]
         order = Qt.SortOrder.DescendingOrder if self.cf_descending else Qt.SortOrder.AscendingOrder
         header.setSortIndicator(column, order)
         header.setSortIndicatorShown(True)
+        rank_header = self.ip_table.horizontalHeaderItem(1)
+        rank_header.setText("排名" if board else "智能推荐")
+        rank_header.setToolTip("来源数据，未在本机复测" if board else
+                               "点击按综合名次排序。下载越快、延迟越低、连接越稳定，排名越靠前。")
         self.ip_table.horizontalHeaderItem(5).setText("来源延迟" if board else "TCP 延迟")
         self.ip_table.horizontalHeaderItem(6).setText("来源丢包率" if board else "TCP 失败率")
         self.ip_table.horizontalHeaderItem(9).setText("来源更新时间" if board else "本机测试时间")
@@ -1728,7 +1737,7 @@ class MainWindow(QMainWindow):
             else:
                 self.cf_results.update(task.results)
                 self._save_cf_results()
-            self.cf_sort, self.cf_descending = "speed", True
+            self.cf_sort, self.cf_descending = "recommend", False
             self._first_cf_page()
             detail = f"{name}{state} · {summary}"
             lines = [f"下载样本 {task.used_bytes / 1_000_000:.2f} MB"]
